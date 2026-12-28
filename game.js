@@ -16,20 +16,24 @@
     PIXELS_PER_METER: 10,
     GRAVITY: 1380,
     // Vehicle tuning
-    CAR_HALF_WIDTH: 76,
+    CAR_HALF_WIDTH: 88,
     CAR_WHEEL_RADIUS: 15,
     CAR_WHEEL_OFFSET_X: 48,
     CAR_ROAD_RIDE_HEIGHT: 32, // Distance from platform top surface to car body baseline
-    CAR_ACCEL: 560,
-    CAR_REVERSE_ACCEL: 380,
-    CAR_BRAKE_DECEL: 820,
-    CAR_BOOST_ACCEL: 940,
-    CAR_FRICTION: 320,
-    CAR_MAX_SPEED: 520, // ~187 km/h
-    CAR_BOOST_MAX_SPEED: 680, // ~245 km/h
-    CAR_MAX_REVERSE: -210, // ~-75 km/h
+    CAR_ACCEL: 620,
+    CAR_REVERSE_ACCEL: 410,
+    CAR_BRAKE_DECEL: 940,
+    CAR_BOOST_ACCEL: 980,
+    CAR_FRICTION: 290,
+    CAR_MAX_SPEED: 540, // ~194 km/h
+    CAR_BOOST_MAX_SPEED: 700, // ~252 km/h
+    CAR_MAX_REVERSE: -220, // ~-79 km/h
+    LEFT_WALL_X: 16,
+    RIGHT_WALL_OFFSET: 22,
     KMH_SCALE: 0.36,
     SPLASH_RESPAWN_DELAY: 1.15,
+    NITRO_DRAIN_RATE: 0.42,
+    NITRO_RECHARGE_RATE: 0.24,
   });
 
   // =========================================================================
@@ -124,6 +128,8 @@
     // Position car cleanly inside the starting grid box with its nose right at the start line
     carSpawnX: PLATFORMS[0].startLineX - 86,
     carSpawnY: PLATFORMS[0].y + CONFIG.CAR_ROAD_RIDE_HEIGHT,
+    minCarX: CONFIG.LEFT_WALL_X + CONFIG.CAR_HALF_WIDTH,
+    maxCarX: LAST_PLATFORM.x + LAST_PLATFORM.width - CONFIG.RIGHT_WALL_OFFSET - CONFIG.CAR_HALF_WIDTH,
     maxCameraX: Math.max(0, LAST_PLATFORM.x + LAST_PLATFORM.width - CONFIG.WIDTH),
   });
 
@@ -151,12 +157,19 @@
     noticeText: "",
     noticeTimer: 0,
     particles: [],
+    skidMarks: [],
     particleSpawnAccum: 0,
     keys: {
       left: false,
       right: false,
       up: false,
       down: false,
+      boost: false,
+    },
+    controlsActive: {
+      accel: false,
+      brake: false,
+      reverse: false,
       boost: false,
     },
     car: {
@@ -171,10 +184,13 @@
       braking: false,
       boosting: false,
       throttleActive: false,
+      reversing: false,
+      nitro: 1,
       splashed: false,
       respawnTimer: 0,
       maxXReached: TRACK.carSpawnX,
       speedKmh: 0,
+      hitWallFlash: 0,
     },
     ui: {
       titleOverlay: null,
@@ -282,6 +298,14 @@
       state.ui.screenStatus.textContent = "WATER HAZARD • RESPAWNING";
       return;
     }
+    if (state.car.braking) {
+      state.ui.screenStatus.textContent = "BRAKING • S / ↓";
+      return;
+    }
+    if (state.car.reversing) {
+      state.ui.screenStatus.textContent = "REVERSE • A / ←";
+      return;
+    }
     if (state.car.boosting) {
       state.ui.screenStatus.textContent = "NITRO BOOST • ACTIVE";
       return;
@@ -290,7 +314,7 @@
       state.ui.screenStatus.textContent = "AIRBORNE • MIND THE GAP";
       return;
     }
-    state.ui.screenStatus.textContent = "DRIVING • R TO RESET";
+    state.ui.screenStatus.textContent = "DRIVING • WASD / ARROWS";
   }
 
   function showNotice(text, duration = 1.6) {
@@ -311,14 +335,18 @@
     c.braking = false;
     c.boosting = false;
     c.throttleActive = false;
+    c.reversing = false;
+    c.nitro = 1;
     c.splashed = false;
     c.respawnTimer = 0;
     c.maxXReached = TRACK.carSpawnX;
     c.speedKmh = 0;
+    c.hitWallFlash = 0;
     state.score = 0;
     state.cameraOverrideX = null;
     state.targetCameraX = 0;
     state.particles.length = 0;
+    state.skidMarks.length = 0;
 
     if (!keepMessage) {
       showNotice("RESET TO START", 1.0);
@@ -446,13 +474,61 @@
     return null;
   }
 
+  function addSkidMark(x, y, width, alpha = 0.45) {
+    if (state.skidMarks.length > 75) {
+      state.skidMarks.shift();
+    }
+    state.skidMarks.push({ x, y, width, alpha });
+  }
+
+  function spawnWallSparks(x, y, dir) {
+    for (let i = 0; i < 8; i++) {
+      spawnParticle(
+        x,
+        y - 10 + (Math.random() - 0.5) * 14,
+        dir * (80 + Math.random() * 140),
+        -70 - Math.random() * 120,
+        2.6 + Math.random() * 2,
+        0.22 + Math.random() * 0.16,
+        i % 2 === 0 ? "#fef08a" : "#fb923c",
+        460
+      );
+    }
+  }
+
+  function updateSkidMarks(dt) {
+    for (let i = state.skidMarks.length - 1; i >= 0; i--) {
+      state.skidMarks[i].alpha -= dt * 0.12;
+      if (state.skidMarks[i].alpha <= 0.02) {
+        state.skidMarks.splice(i, 1);
+      }
+    }
+  }
+
+  function drawSkidMarks(ctx) {
+    ctx.save();
+    for (const m of state.skidMarks) {
+      ctx.fillStyle = `rgba(8, 11, 18, ${m.alpha.toFixed(3)})`;
+      ctx.fillRect(m.x, m.y, m.width, 4);
+    }
+    ctx.restore();
+  }
+
   function updateVehicle(dt) {
     const c = state.car;
+
+    if (c.hitWallFlash > 0) {
+      c.hitWallFlash = Math.max(0, c.hitWallFlash - dt);
+    }
 
     // Splash respawn countdown
     if (c.splashed) {
       c.respawnTimer -= dt;
       c.speedKmh = 0;
+      state.controlsActive.accel = false;
+      state.controlsActive.brake = false;
+      state.controlsActive.reverse = false;
+      state.controlsActive.boost = false;
       if (c.respawnTimer <= 0) {
         resetVehicle(true);
         showNotice("RESPAWNED AT START", 1.1);
@@ -468,28 +544,38 @@
     c.braking = false;
     c.boosting = false;
     c.throttleActive = false;
+    c.reversing = false;
 
     if (c.grounded) {
-      if (wantForward && !wantLeft) {
-        c.throttleActive = true;
-        c.boosting = wantBoost;
-        const accel = c.boosting ? CONFIG.CAR_BOOST_ACCEL : CONFIG.CAR_ACCEL;
-        const maxSpeed = c.boosting ? CONFIG.CAR_BOOST_MAX_SPEED : CONFIG.CAR_MAX_SPEED;
-        c.vx = Math.min(c.vx + accel * dt, maxSpeed);
-      } else if (wantLeft) {
-        if (c.vx > 18) {
-          c.braking = true;
-          c.vx = Math.max(0, c.vx - CONFIG.CAR_BRAKE_DECEL * dt);
-        } else {
-          c.vx = Math.max(CONFIG.CAR_MAX_REVERSE, c.vx - CONFIG.CAR_REVERSE_ACCEL * dt);
-        }
-      } else if (wantBrake) {
+      // Dedicated brake key (S / ArrowDown) always takes highest priority
+      if (wantBrake) {
         c.braking = Math.abs(c.vx) > 8;
         if (c.vx > 0) {
           c.vx = Math.max(0, c.vx - CONFIG.CAR_BRAKE_DECEL * dt);
         } else if (c.vx < 0) {
           c.vx = Math.min(0, c.vx + CONFIG.CAR_BRAKE_DECEL * dt);
         }
+      } else if (wantLeft && !wantForward) {
+        // Left key brakes sharply when moving forward, then reverses smoothly
+        if (c.vx > 18) {
+          c.braking = true;
+          c.vx = Math.max(0, c.vx - CONFIG.CAR_BRAKE_DECEL * dt);
+        } else {
+          c.reversing = true;
+          c.vx = Math.max(CONFIG.CAR_MAX_REVERSE, c.vx - CONFIG.CAR_REVERSE_ACCEL * dt);
+        }
+      } else if (wantForward && !wantLeft) {
+        c.throttleActive = true;
+        if (wantBoost && c.nitro > 0.04) {
+          c.boosting = true;
+          c.nitro = Math.max(0, c.nitro - CONFIG.NITRO_DRAIN_RATE * dt);
+        }
+        // Subtle torque curve: punchy launch from low speed, smooth taper near top speed
+        const maxSpeed = c.boosting ? CONFIG.CAR_BOOST_MAX_SPEED : CONFIG.CAR_MAX_SPEED;
+        const baseAccel = c.boosting ? CONFIG.CAR_BOOST_ACCEL : CONFIG.CAR_ACCEL;
+        const speedRatio = clamp(c.vx / maxSpeed, 0, 1);
+        const torqueFactor = c.boosting ? 1.0 : 1.18 - speedRatio * 0.42;
+        c.vx = Math.min(c.vx + baseAccel * torqueFactor * dt, maxSpeed);
       } else {
         // Gentle rolling friction when coasting
         if (c.vx > 0) {
@@ -499,25 +585,46 @@
         }
       }
     } else {
-      // Minimal horizontal air drag when crossing over gaps
-      c.vx *= Math.pow(0.96, dt * 60);
+      // Airborne air drag + subtle pitch control
+      c.vx *= Math.pow(0.97, dt * 60);
       c.vy += CONFIG.GRAVITY * dt;
     }
+
+    // Recharge nitro steadily when not actively boosting
+    if (!c.boosting) {
+      c.nitro = Math.min(1, c.nitro + CONFIG.NITRO_RECHARGE_RATE * dt);
+    }
+
+    // Update live HUD control indicator state
+    state.controlsActive.accel = c.throttleActive;
+    state.controlsActive.brake = c.braking;
+    state.controlsActive.reverse = c.reversing;
+    state.controlsActive.boost = c.boosting;
 
     // Integrate position
     const prevY = c.y;
     c.x += c.vx * dt;
     c.y += c.vy * dt;
 
-    // World horizontal bounds (left start abutment & right finish barrier wall)
-    const minX = 96;
-    const maxX = TRACK.totalWidth - 110;
-    if (c.x < minX) {
-      c.x = minX;
-      if (c.vx < 0) c.vx = 0;
-    } else if (c.x > maxX) {
-      c.x = maxX;
-      if (c.vx > 0) c.vx = 0;
+    // Hard horizontal movement boundaries (start abutment & finish safety wall)
+    if (c.x < TRACK.minCarX) {
+      const impactSpeed = Math.abs(c.vx);
+      c.x = TRACK.minCarX;
+      c.vx = impactSpeed > 90 ? impactSpeed * 0.18 : 0;
+      if (impactSpeed > 110) {
+        c.hitWallFlash = 0.25;
+        spawnWallSparks(TRACK.minCarX - CONFIG.CAR_HALF_WIDTH + 6, c.y - 6, 1);
+        showNotice("START BOUNDARY", 0.75);
+      }
+    } else if (c.x > TRACK.maxCarX) {
+      const impactSpeed = Math.abs(c.vx);
+      c.x = TRACK.maxCarX;
+      c.vx = impactSpeed > 90 ? -impactSpeed * 0.2 : 0;
+      if (impactSpeed > 110) {
+        c.hitWallFlash = 0.25;
+        spawnWallSparks(TRACK.maxCarX + CONFIG.CAR_HALF_WIDTH - 6, c.y - 6, -1);
+        showNotice("TRACK END BOUNDARY", 0.85);
+      }
     }
 
     // Ground collision check against track platforms
@@ -528,6 +635,12 @@
       c.grounded = true;
     } else if (!support) {
       c.grounded = false;
+    }
+
+    // Upper vertical safety ceiling
+    if (c.y < 120) {
+      c.y = 120;
+      if (c.vy < 0) c.vy = 0;
     }
 
     // Check water hazard splash below deck
@@ -546,16 +659,17 @@
     c.wheelAngle += (c.vx * dt) / CONFIG.CAR_WHEEL_RADIUS;
     c.speedKmh = c.vx * CONFIG.KMH_SCALE;
 
-    // Dynamic chassis pitch (nose lift on accel, nose dive on brake, pitch follows velocity airborne)
+    // Dynamic chassis pitch (with subtle air pitch trim using A/D or ←/→)
     let targetAngle = 0;
     if (!c.grounded) {
-      targetAngle = clamp(c.vy / 850, -0.18, 0.34);
+      const airTrim = (wantForward ? 0.08 : 0) - (wantLeft ? 0.08 : 0);
+      targetAngle = clamp(c.vy / 850 + airTrim, -0.22, 0.36);
     } else if (c.braking) {
-      targetAngle = 0.032;
+      targetAngle = 0.036;
     } else if (c.boosting) {
-      targetAngle = -0.028;
+      targetAngle = -0.032;
     } else if (c.throttleActive && c.vx < CONFIG.CAR_MAX_SPEED - 15) {
-      targetAngle = -0.014;
+      targetAngle = -0.016;
     }
     c.angle += (targetAngle - c.angle) * Math.min(1, dt * 10);
 
@@ -569,22 +683,28 @@
       }
     }
 
+    // Tire skid marks on hard braking
+    if (c.grounded && c.braking && Math.abs(c.vx) > 120) {
+      addSkidMark(c.x - CONFIG.CAR_WHEEL_OFFSET_X - 8, c.y + 8, Math.max(10, Math.abs(c.vx) * dt * 1.4), 0.48);
+      addSkidMark(c.x + CONFIG.CAR_WHEEL_OFFSET_X - 8, c.y + 8, Math.max(8, Math.abs(c.vx) * dt * 1.1), 0.28);
+    }
+
     // Emit subtle tire dust / boost sparks
     state.particleSpawnAccum += dt;
     if (c.grounded && state.particleSpawnAccum >= 0.045) {
-      if ((c.throttleActive && Math.abs(c.vx) > 25) || c.braking) {
+      if ((c.throttleActive && Math.abs(c.vx) > 25) || c.braking || c.reversing) {
         state.particleSpawnAccum = 0;
         const smokeColor = c.boosting
           ? "rgba(56, 189, 248, 0.85)"
           : c.braking
-            ? "rgba(226, 232, 240, 0.55)"
+            ? "rgba(226, 232, 240, 0.62)"
             : "rgba(203, 213, 225, 0.32)";
         spawnParticle(
-          c.x - 58,
+          c.x + (c.reversing ? 56 : -58),
           c.y + 4,
-          -c.vx * 0.12 - (20 + Math.random() * 40),
+          -c.vx * 0.12 - (c.reversing ? -30 : 20 + Math.random() * 40),
           -18 - Math.random() * 24,
-          c.boosting ? 4.2 : 5,
+          c.boosting ? 4.2 : c.braking ? 6 : 5,
           0.32 + Math.random() * 0.18,
           smokeColor,
           -18
@@ -636,6 +756,7 @@
     const smooth = 1 - Math.exp(-7.5 * dt);
     state.cameraX += (state.targetCameraX - state.cameraX) * smooth;
 
+    updateSkidMarks(dt);
     updateParticles(dt);
     updateHudReadout();
   }
@@ -1566,6 +1687,76 @@
     ctx.textAlign = "right";
     ctx.fillText("F", rect.x + rect.w - 6, rect.y + rect.h / 2 + 0.5);
     ctx.restore();
+
+    if (state.screen === "playing") {
+      drawControlsTelemetry(ctx, rect);
+    }
+  }
+
+  function drawControlsTelemetry(ctx, mapRect) {
+    const c = state.car;
+    const panelY = mapRect.y + 3;
+    const panelH = 26;
+
+    // Left: live Brake / Reverse / Gas pedal indicators
+    const leftX = mapRect.x - 166;
+    ctx.save();
+    ctx.fillStyle = "rgba(9, 17, 34, 0.78)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(leftX, panelY, 152, panelH, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    const pills = [
+      { label: "REV", active: state.controlsActive.reverse, color: "#38bdf8", x: leftX + 28 },
+      { label: "BRK", active: state.controlsActive.brake, color: "#ef4444", x: leftX + 76 },
+      { label: "GAS", active: state.controlsActive.accel, color: "#22c55e", x: leftX + 124 },
+    ];
+    ctx.font = '800 9.5px "Cascadia Mono", Consolas, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const p of pills) {
+      ctx.fillStyle = p.active ? p.color : "rgba(30, 41, 59, 0.9)";
+      ctx.beginPath();
+      ctx.roundRect(p.x - 20, panelY + 5, 40, panelH - 10, 5);
+      ctx.fill();
+      ctx.fillStyle = p.active ? "#0b1220" : "#64748b";
+      ctx.fillText(p.label, p.x, panelY + panelH / 2 + 0.5);
+    }
+
+    // Right: rechargeable Nitro gauge
+    const rightX = mapRect.x + mapRect.w + 14;
+    ctx.fillStyle = "rgba(9, 17, 34, 0.78)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.beginPath();
+    ctx.roundRect(rightX, panelY, 152, panelH, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = c.boosting ? "#7dd3fc" : "#94a3b8";
+    ctx.textAlign = "left";
+    ctx.fillText("NOS", rightX + 10, panelY + panelH / 2 + 0.5);
+
+    const barX = rightX + 38;
+    const barW = 102;
+    ctx.fillStyle = "#1e293b";
+    ctx.beginPath();
+    ctx.roundRect(barX, panelY + 8, barW, 10, 4);
+    ctx.fill();
+
+    const fillW = Math.max(0, barW * c.nitro);
+    if (fillW > 0) {
+      const nosGrad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
+      nosGrad.addColorStop(0, "#38bdf8");
+      nosGrad.addColorStop(1, c.boosting ? "#f0f9ff" : "#f59e0b");
+      ctx.fillStyle = nosGrad;
+      ctx.beginPath();
+      ctx.roundRect(barX, panelY + 8, fillW, 10, 4);
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
   function drawNoticeBanner(ctx) {
@@ -1638,6 +1829,7 @@
     for (const gap of TRACK.gaps) {
       drawGapSignifiers(ctx, gap);
     }
+    drawSkidMarks(ctx);
     drawRaceCar(ctx);
     drawParticles(ctx);
 
@@ -1731,65 +1923,59 @@
     }
 
     window.addEventListener("keydown", (event) => {
+      const code = event.code;
       const key = event.key;
-      const isDriveKey =
-        key === "ArrowRight" ||
-        key === "ArrowLeft" ||
-        key === "ArrowUp" ||
-        key === "ArrowDown" ||
-        key === "d" ||
-        key === "D" ||
-        key === "a" ||
-        key === "A" ||
-        key === "w" ||
-        key === "W" ||
-        key === "s" ||
-        key === "S" ||
-        key === " ";
+      const isRight = code === "ArrowRight" || code === "KeyD" || key === "d" || key === "D";
+      const isLeft = code === "ArrowLeft" || code === "KeyA" || key === "a" || key === "A";
+      const isUp = code === "ArrowUp" || code === "KeyW" || key === "w" || key === "W";
+      const isDown = code === "ArrowDown" || code === "KeyS" || key === "s" || key === "S";
+      const isBoost = code === "Space" || key === " ";
+      const isReset = code === "KeyR" || key === "r" || key === "R";
 
-      if (isDriveKey) {
+      if (isRight || isLeft || isUp || isDown || isBoost) {
         event.preventDefault();
       }
 
-      if (key === "ArrowRight" || key === "d" || key === "D") {
+      if (isRight) {
         state.keys.right = true;
         if (state.screen === "title") setScreen("playing");
-      } else if (key === "ArrowLeft" || key === "a" || key === "A") {
+      } else if (isLeft) {
         state.keys.left = true;
         if (state.screen === "title") setScreen("playing");
-      } else if (key === "ArrowUp" || key === "w" || key === "W") {
+      } else if (isUp) {
         state.keys.up = true;
         if (state.screen === "title") setScreen("playing");
-      } else if (key === "ArrowDown" || key === "s" || key === "S") {
+      } else if (isDown) {
         state.keys.down = true;
-      } else if (key === " ") {
+      } else if (isBoost) {
         state.keys.boost = true;
         if (state.screen === "title") setScreen("playing");
-      } else if (key === "Enter" && state.screen === "title") {
+      } else if ((code === "Enter" || key === "Enter") && state.screen === "title") {
         event.preventDefault();
         setScreen("playing");
-      } else if (key === "r" || key === "R") {
+      } else if (isReset) {
         if (state.screen === "title") {
           setScreen("playing");
         } else {
           resetVehicle(false);
         }
-      } else if (key === "Escape" && state.screen === "playing") {
+      } else if ((code === "Escape" || key === "Escape") && state.screen === "playing") {
         setScreen("title");
       }
     });
 
     window.addEventListener("keyup", (event) => {
+      const code = event.code;
       const key = event.key;
-      if (key === "ArrowRight" || key === "d" || key === "D") {
+      if (code === "ArrowRight" || code === "KeyD" || key === "d" || key === "D") {
         state.keys.right = false;
-      } else if (key === "ArrowLeft" || key === "a" || key === "A") {
+      } else if (code === "ArrowLeft" || code === "KeyA" || key === "a" || key === "A") {
         state.keys.left = false;
-      } else if (key === "ArrowUp" || key === "w" || key === "W") {
+      } else if (code === "ArrowUp" || code === "KeyW" || key === "w" || key === "W") {
         state.keys.up = false;
-      } else if (key === "ArrowDown" || key === "s" || key === "S") {
+      } else if (code === "ArrowDown" || code === "KeyS" || key === "s" || key === "S") {
         state.keys.down = false;
-      } else if (key === " ") {
+      } else if (code === "Space" || key === " ") {
         state.keys.boost = false;
       }
     });
