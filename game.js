@@ -3099,6 +3099,8 @@
   function bindUI() {
     state.ui.titleOverlay = document.getElementById("title-overlay");
     state.ui.btnReady = document.getElementById("btn-ready");
+    state.ui.btnRestart = document.getElementById("btn-restart");
+    state.ui.btnNextLevel = document.getElementById("btn-next-level");
     state.ui.btnSound = document.getElementById("btn-sound");
     state.ui.btnFullscreen = document.getElementById("btn-fullscreen");
     state.ui.hudLevel = document.getElementById("hud-level");
@@ -3111,6 +3113,20 @@
 
     if (state.ui.btnReady) {
       state.ui.btnReady.addEventListener("click", () => setScreen("playing"));
+    }
+
+    if (state.ui.btnRestart) {
+      state.ui.btnRestart.addEventListener("click", () => {
+        resetVehicle(true);
+        setScreen("playing");
+      });
+    }
+
+    if (state.ui.btnNextLevel) {
+      state.ui.btnNextLevel.addEventListener("click", () => {
+        loadLevel(state.level === 1 ? 2 : 1);
+        setScreen("playing");
+      });
     }
 
     if (state.ui.btnSound) {
