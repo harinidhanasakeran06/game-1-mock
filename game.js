@@ -126,8 +126,58 @@
     });
   }
 
+  const LEVEL_1_PLATFORMS = PLATFORMS;
+
+  const LEVEL_2_PLATFORMS = [
+    { id: "l2-start", label: "LAUNCH DECK", x: 0, width: 600, y: 500, type: "start", startLineX: 280, lampSpacing: 170 },
+    { id: "l2-1", label: "TURBO STEP", x: 820, width: 490, y: 468, type: "road", lampSpacing: 170 },
+    { id: "l2-2", label: "DROP ZONE", x: 1550, width: 470, y: 520, type: "road", lampSpacing: 165 },
+    { id: "l2-3", label: "HIGH ARCH", x: 2290, width: 520, y: 452, type: "road", hasTower: true, lampSpacing: 180 },
+    { id: "l2-4", label: "SEA SKIMMER", x: 3060, width: 460, y: 516, type: "road", lampSpacing: 160 },
+    { id: "l2-5", label: "SKY RIDGE", x: 3780, width: 500, y: 456, type: "road", hasTower: true, lampSpacing: 175 },
+    { id: "l2-6", label: "FINAL SPRINT", x: 4530, width: 470, y: 496, type: "road", lampSpacing: 170 },
+    { id: "l2-finish", label: "FINISH DECK", x: 5260, width: 760, y: 472, type: "finish", finishLineX: 5640, lampSpacing: 175 },
+  ];
+
+  const LEVEL_CONFIGS = {
+    1: {
+      name: "LEVEL 1 • COASTAL WARMUP",
+      platforms: LEVEL_1_PLATFORMS,
+      bridgeActiveTime: 6.5,
+      bridgeWarningTime: 2.0,
+      bridgeCooldownTime: 0.9,
+    },
+    2: {
+      name: "LEVEL 2 • SKYLINE RUSH",
+      platforms: LEVEL_2_PLATFORMS,
+      bridgeActiveTime: 4.5,
+      bridgeWarningTime: 1.5,
+      bridgeCooldownTime: 1.2,
+    },
+  };
+
+  function buildGapsFromPlatforms(platforms) {
+    const gaps = [];
+    for (let i = 0; i < platforms.length - 1; i++) {
+      const left = platforms[i];
+      const right = platforms[i + 1];
+      const gapX = left.x + left.width;
+      const gapWidth = right.x - gapX;
+      gaps.push({
+        index: i + 1,
+        x: gapX,
+        width: gapWidth,
+        leftY: left.y,
+        rightY: right.y,
+        spanMeters: Math.round(gapWidth / CONFIG.PIXELS_PER_METER),
+        elevationDelta: Math.round((left.y - right.y) / 2),
+      });
+    }
+    return gaps;
+  }
+
   const LAST_PLATFORM = PLATFORMS[PLATFORMS.length - 1];
-  const TRACK = Object.freeze({
+  const TRACK = {
     platforms: PLATFORMS,
     gaps: GAPS,
     totalWidth: LAST_PLATFORM.x + LAST_PLATFORM.width,
@@ -139,10 +189,10 @@
     minCarX: CONFIG.LEFT_WALL_X + CONFIG.CAR_HALF_WIDTH,
     maxCarX: LAST_PLATFORM.x + LAST_PLATFORM.width - CONFIG.RIGHT_WALL_OFFSET - CONFIG.CAR_HALF_WIDTH,
     maxCameraX: Math.max(0, LAST_PLATFORM.x + LAST_PLATFORM.width - CONFIG.WIDTH),
-  });
+  };
 
   function createInitialBridges() {
-    return GAPS.map((gap) => ({
+    return TRACK.gaps.map((gap) => ({
       index: gap.index,
       gap,
       status: "inactive", // "inactive" | "deploying" | "active" | "warning" | "retracting" | "cooldown"
@@ -182,6 +232,7 @@
     elapsed: 0,
     rafId: null,
     screen: "title", // "title" | "playing" | "paused" | "won" | "lost"
+    level: 1,
     soundEnabled: true,
     cameraX: 0,
     targetCameraX: 0,
@@ -332,10 +383,34 @@
     updateStatusBadge();
   }
 
+  function loadLevel(levelNum) {
+    const cfg = LEVEL_CONFIGS[levelNum] || LEVEL_CONFIGS[1];
+    state.level = LEVEL_CONFIGS[levelNum] ? levelNum : 1;
+
+    const plats = cfg.platforms;
+    const gaps = buildGapsFromPlatforms(plats);
+    const last = plats[plats.length - 1];
+
+    TRACK.platforms = plats;
+    TRACK.gaps = gaps;
+    TRACK.totalWidth = last.x + last.width;
+    TRACK.startX = plats[0].startLineX;
+    TRACK.finishX = last.finishLineX;
+    TRACK.carSpawnX = plats[0].startLineX - 86;
+    TRACK.carSpawnY = plats[0].y + CONFIG.CAR_ROAD_RIDE_HEIGHT;
+    TRACK.minCarX = CONFIG.LEFT_WALL_X + CONFIG.CAR_HALF_WIDTH;
+    TRACK.maxCarX = last.x + last.width - CONFIG.RIGHT_WALL_OFFSET - CONFIG.CAR_HALF_WIDTH;
+    TRACK.maxCameraX = Math.max(0, last.x + last.width - CONFIG.WIDTH);
+
+    resetVehicle(true);
+    showNotice(cfg.name, 1.4);
+    updateStatusBadge();
+  }
+
   function updateStatusBadge() {
     if (!state.ui.screenStatus) return;
     if (state.screen === "title") {
-      state.ui.screenStatus.textContent = `${CONFIG.LEVEL_NAME}`;
+      state.ui.screenStatus.textContent = `${LEVEL_CONFIGS[state.level].name}`;
       return;
     }
     if (state.screen === "paused") {
@@ -2691,7 +2766,7 @@
   }
 
   function drawTutorialInstructions(ctx) {
-    if (state.screen !== "playing") return;
+    if (state.screen !== "playing" || state.level !== 1) return;
 
     const steps = [
       {
@@ -2802,13 +2877,21 @@
     const isWon = state.screen === "won";
     const isLost = state.screen === "lost";
     const accent = isWon ? "#4ade80" : isLost ? "#ef4444" : "#38bdf8";
-    const title = isWon ? "LEVEL 1 COMPLETE!" : isLost ? "SPLASH! RACE OVER" : "PAUSED";
+    const title = isWon ? `LEVEL ${state.level} COMPLETE!` : isLost ? "SPLASH! RACE OVER" : "PAUSED";
     const subtitle = isWon
-      ? `All ${TRACK.gaps.length} bridge challenges cleared — great driving!`
+      ? state.level === 1
+        ? `All ${TRACK.gaps.length} gaps cleared! Press N for Level 2.`
+        : `You conquered all ${TRACK.gaps.length} Skyline Rush gaps!`
       : isLost
         ? "Activate the bridge before crossing the gap."
         : "Press P or Esc to resume driving.";
-    const actionLabel = isWon ? "RACE AGAIN  [R]" : isLost ? "RETRY  [R]" : "RESUME  [P]";
+    const actionLabel = isWon
+      ? state.level === 1
+        ? "NEXT LEVEL  [N]"
+        : "RACE AGAIN  [R]"
+      : isLost
+        ? "RETRY  [R]"
+        : "RESUME  [P]";
 
     const cardW = 420;
     const cardH = 228;
@@ -3002,10 +3085,18 @@
       }
 
       if (state.screen === "won" || state.screen === "lost") {
-        if ((code === "Enter" || key === "Enter" || isBoost || isReset) && !event.repeat) {
+        if ((code === "KeyN" || key === "n" || key === "N") && state.screen === "won" && state.level === 1 && !event.repeat) {
+          loadLevel(2);
+          setScreen("playing");
+        } else if ((code === "Enter" || key === "Enter" || isBoost || isReset) && !event.repeat) {
           resetVehicle(true);
           setScreen("playing");
         }
+        return;
+      }
+
+      if ((code === "KeyL" || key === "l" || key === "L") && !event.repeat) {
+        loadLevel(state.level === 1 ? 2 : 1);
         return;
       }
 
