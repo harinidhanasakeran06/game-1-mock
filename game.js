@@ -2802,9 +2802,9 @@
     const isWon = state.screen === "won";
     const isLost = state.screen === "lost";
     const accent = isWon ? "#4ade80" : isLost ? "#ef4444" : "#38bdf8";
-    const title = isWon ? "RACE COMPLETE!" : isLost ? "SPLASH! RACE OVER" : "PAUSED";
+    const title = isWon ? "LEVEL 1 COMPLETE!" : isLost ? "SPLASH! RACE OVER" : "PAUSED";
     const subtitle = isWon
-      ? "You conquered every bridge crossing!"
+      ? `All ${TRACK.gaps.length} bridge challenges cleared — great driving!`
       : isLost
         ? "Activate the bridge before crossing the gap."
         : "Press P or Esc to resume driving.";
