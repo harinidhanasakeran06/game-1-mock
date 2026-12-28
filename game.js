@@ -34,13 +34,14 @@
     SPLASH_RESPAWN_DELAY: 1.15,
     NITRO_DRAIN_RATE: 0.42,
     NITRO_RECHARGE_RATE: 0.24,
-    // Temporary bridge system tuning
-    BRIDGE_DEPLOY_TIME: 0.48,
-    BRIDGE_ACTIVE_TIME: 5.0,
-    BRIDGE_WARNING_TIME: 1.6,
+    // Temporary bridge system tuning (Level 1 beginner-friendly duration)
+    LEVEL_NAME: "LEVEL 1 • COASTAL WARMUP",
+    BRIDGE_DEPLOY_TIME: 0.44,
+    BRIDGE_ACTIVE_TIME: 6.5,
+    BRIDGE_WARNING_TIME: 2.0,
     BRIDGE_RETRACT_TIME: 0.44,
-    BRIDGE_COOLDOWN_TIME: 1.15,
-    BRIDGE_TRIGGER_RANGE: 620, // Distance ahead of car where E/B activates a gap bridge
+    BRIDGE_COOLDOWN_TIME: 0.9,
+    BRIDGE_TRIGGER_RANGE: 680, // Generous distance ahead of car where E/B activates a gap bridge
   });
 
   // =========================================================================
@@ -334,7 +335,7 @@
   function updateStatusBadge() {
     if (!state.ui.screenStatus) return;
     if (state.screen === "title") {
-      state.ui.screenStatus.textContent = "VEHICLE READY • START GRID";
+      state.ui.screenStatus.textContent = `${CONFIG.LEVEL_NAME}`;
       return;
     }
     if (state.screen === "paused") {
@@ -2689,6 +2690,66 @@
     ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
   }
 
+  function drawTutorialInstructions(ctx) {
+    if (state.screen !== "playing") return;
+
+    const steps = [
+      {
+        x: 240,
+        y: 356,
+        title: "STEP 1: DRIVE",
+        hint: "Hold  W / D  or  →  to accelerate",
+        visible: state.car.x < 720,
+        accent: "#38bdf8",
+      },
+      {
+        x: 680,
+        y: 318,
+        title: "STEP 2: DEPLOY BRIDGE",
+        hint: "Press  E  or  B  before the gap!",
+        visible: state.car.x > 160 && state.bridgesCrossed === 0,
+        accent: "#4ade80",
+      },
+      {
+        x: 1120,
+        y: 356,
+        title: "STEP 3: BOOST & BRAKE",
+        hint: "Hold  Space  for Nitro  •  S / ↓  to Brake",
+        visible: state.car.x > 740 && state.car.x < 1650,
+        accent: "#f59e0b",
+      },
+    ];
+
+    ctx.save();
+    for (const s of steps) {
+      if (!s.visible || !isVisible(s.x - 160, 320, 80)) continue;
+
+      const boxW = 290;
+      const boxH = 54;
+      const bx = s.x - boxW / 2;
+      const by = s.y - boxH / 2 + Math.sin(state.elapsed * 2.5 + s.x * 0.01) * 3;
+
+      ctx.fillStyle = "rgba(9, 17, 34, 0.84)";
+      ctx.strokeStyle = s.accent;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, boxW, boxH, 10);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = s.accent;
+      ctx.font = '800 11px "Cascadia Mono", Consolas, monospace';
+      ctx.fillText(s.title, s.x, by + 17);
+
+      ctx.fillStyle = "#f1f5f9";
+      ctx.font = '600 12px "Segoe UI", system-ui, sans-serif';
+      ctx.fillText(s.hint, s.x, by + 37);
+    }
+    ctx.restore();
+  }
+
   function render() {
     const ctx = state.ctx;
     if (!ctx) return;
@@ -2720,6 +2781,7 @@
     }
     drawSkidMarks(ctx);
     drawRaceCar(ctx);
+    drawTutorialInstructions(ctx);
     drawBridgeFX(ctx);
     drawParticles(ctx);
 
