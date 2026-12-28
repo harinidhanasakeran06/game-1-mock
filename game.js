@@ -153,6 +153,7 @@
       lockBounce: 0, // Damped spring snap on latch
       waveProgress: 1, // Traveling energy shimmer along truss (0..1)
       badgeShake: 0, // Subtle horizontal shake if triggered while cooling down
+      lastWholeSecond: 0, // Tracks final 3-2-1 countdown ticks
       carCrossed: false,
     }));
   }
@@ -746,6 +747,7 @@
           b.progress = 1;
           b.status = "active";
           b.timer = CONFIG.BRIDGE_ACTIVE_TIME;
+          b.lastWholeSecond = Math.ceil(CONFIG.BRIDGE_ACTIVE_TIME);
           b.flashTimer = 0.34;
           b.lockBounce = 1.0;
           b.waveProgress = 0;
@@ -758,12 +760,23 @@
         }
       } else if (b.status === "active") {
         b.timer -= dt;
+        const whole = Math.ceil(b.timer);
+        if (whole <= 3 && whole >= 1 && whole < b.lastWholeSecond) {
+          b.lastWholeSecond = whole;
+          spawnFloatingText(midX, topY, `${whole}`, "#7dd3fc", 0.55);
+        }
         if (b.timer <= CONFIG.BRIDGE_WARNING_TIME) {
           b.status = "warning";
           spawnFloatingText(midX, topY, "CLOSING!", "#fb923c", 0.85);
         }
       } else if (b.status === "warning") {
         b.timer -= dt;
+        const whole = Math.ceil(b.timer);
+        if (whole <= 3 && whole >= 1 && whole < b.lastWholeSecond) {
+          b.lastWholeSecond = whole;
+          spawnFloatingText(midX, topY, `${whole}`, "#fca5a5", 0.55);
+          spawnPulseRing(midX, (b.gap.leftY + b.gap.rightY) / 2, 42, "#ef4444", 0.32);
+        }
         if (b.timer <= 0) {
           b.timer = 0;
           b.status = "retracting";
@@ -2465,6 +2478,71 @@
     ctx.restore();
   }
 
+  function drawActiveBridgeTimers(ctx) {
+    if (state.screen !== "playing") return;
+    const live = state.bridges.filter(
+      (b) => b.status === "deploying" || b.status === "active" || b.status === "warning" || b.status === "retracting"
+    );
+    if (live.length === 0) return;
+
+    const chipW = 148;
+    const chipH = 26;
+    const gapX = 10;
+    const totalW = live.length * chipW + (live.length - 1) * gapX;
+    let startX = (CONFIG.WIDTH - totalW) / 2;
+    const y = 80;
+
+    ctx.save();
+    for (const b of live) {
+      const isWarn = b.status === "warning" || b.status === "retracting";
+      const ratio = b.status === "deploying"
+        ? b.progress
+        : b.status === "retracting"
+          ? 0
+          : clamp(b.timer / CONFIG.BRIDGE_ACTIVE_TIME, 0, 1);
+
+      ctx.fillStyle = "rgba(9, 17, 34, 0.82)";
+      ctx.strokeStyle = isWarn ? "rgba(239, 68, 68, 0.9)" : "rgba(56, 189, 248, 0.85)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(startX, y, chipW, chipH, 8);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = isWarn ? "#fca5a5" : "#bae6fd";
+      ctx.font = '800 10px "Cascadia Mono", Consolas, monospace';
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`B${b.index}`, startX + 9, y + chipH / 2 + 0.5);
+
+      const barX = startX + 32;
+      const barW = 70;
+      ctx.fillStyle = "#1e293b";
+      ctx.beginPath();
+      ctx.roundRect(barX, y + 9, barW, 8, 4);
+      ctx.fill();
+
+      if (ratio > 0.01) {
+        ctx.fillStyle = isWarn ? "#ef4444" : "#22d3ee";
+        ctx.beginPath();
+        ctx.roundRect(barX, y + 9, barW * ratio, 8, 4);
+        ctx.fill();
+      }
+
+      ctx.textAlign = "right";
+      const label = b.status === "deploying"
+        ? "OPEN"
+        : b.status === "retracting"
+          ? "CLOSE"
+          : `${b.timer.toFixed(1)}s`;
+      ctx.fillStyle = isWarn ? "#fecaca" : "#e0f2fe";
+      ctx.fillText(label, startX + chipW - 8, y + chipH / 2 + 0.5);
+
+      startX += chipW + gapX;
+    }
+    ctx.restore();
+  }
+
   function drawNoticeBanner(ctx) {
     if (state.noticeTimer <= 0 || !state.noticeText) return;
 
@@ -2553,6 +2631,7 @@
     ctx.restore();
 
     drawAtmosphere(ctx);
+    drawActiveBridgeTimers(ctx);
     drawNoticeBanner(ctx);
     drawTrackMinimap(ctx);
   }
