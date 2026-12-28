@@ -131,11 +131,11 @@
   const LEVEL_2_PLATFORMS = [
     { id: "l2-start", label: "LAUNCH DECK", x: 0, width: 600, y: 500, type: "start", startLineX: 280, lampSpacing: 170 },
     { id: "l2-1", label: "TURBO STEP", x: 820, width: 490, y: 468, type: "road", lampSpacing: 170 },
-    { id: "l2-2", label: "DROP ZONE", x: 1550, width: 470, y: 520, type: "road", lampSpacing: 165 },
+    { id: "l2-2", label: "DROP ELEVATOR", x: 1550, width: 470, y: 508, type: "road", lampSpacing: 165, baseX: 1550, baseY: 508, dx: 0, dy: 0, motion: { axis: "y", amp: 24, speed: 1.35, phase: 0 } },
     { id: "l2-3", label: "HIGH ARCH", x: 2290, width: 520, y: 452, type: "road", hasTower: true, lampSpacing: 180 },
-    { id: "l2-4", label: "SEA SKIMMER", x: 3060, width: 460, y: 516, type: "road", lampSpacing: 160 },
+    { id: "l2-4", label: "WAVE DECK", x: 3060, width: 460, y: 504, type: "road", lampSpacing: 160, baseX: 3060, baseY: 504, dx: 0, dy: 0, motion: { axis: "y", amp: 28, speed: 1.65, phase: 1.8 } },
     { id: "l2-5", label: "SKY RIDGE", x: 3780, width: 500, y: 456, type: "road", hasTower: true, lampSpacing: 175 },
-    { id: "l2-6", label: "FINAL SPRINT", x: 4530, width: 470, y: 496, type: "road", lampSpacing: 170 },
+    { id: "l2-6", label: "SHIFTER SPAN", x: 4530, width: 470, y: 496, type: "road", lampSpacing: 170, baseX: 4530, baseY: 496, dx: 0, dy: 0, motion: { axis: "x", amp: 26, speed: 1.25, phase: 0.9 } },
     { id: "l2-finish", label: "FINISH DECK", x: 5260, width: 760, y: 472, type: "finish", finishLineX: 5640, lampSpacing: 175 },
   ];
 
@@ -852,6 +852,45 @@
     }
   }
 
+  function updateMovingPlatforms(dt) {
+    let anyMoved = false;
+    for (const p of TRACK.platforms) {
+      if (!p.motion) {
+        p.dx = 0;
+        p.dy = 0;
+        continue;
+      }
+      const oldX = p.x;
+      const oldY = p.y;
+      const offset = Math.sin(state.elapsed * p.motion.speed + p.motion.phase) * p.motion.amp;
+      if (p.motion.axis === "y") {
+        p.y = p.baseY + offset;
+      } else {
+        p.x = p.baseX + offset;
+      }
+      p.dx = p.x - oldX;
+      p.dy = p.y - oldY;
+      if (p.dx !== 0 || p.dy !== 0) anyMoved = true;
+    }
+
+    if (!anyMoved) return;
+
+    // Keep derived gaps and active bridge endpoints locked to moving platforms
+    for (let i = 0; i < TRACK.gaps.length; i++) {
+      const left = TRACK.platforms[i];
+      const right = TRACK.platforms[i + 1];
+      const g = TRACK.gaps[i];
+      g.x = left.x + left.width;
+      g.width = right.x - g.x;
+      g.leftY = left.y;
+      g.rightY = right.y;
+      g.spanMeters = Math.round(g.width / CONFIG.PIXELS_PER_METER);
+      if (state.bridges[i]) {
+        state.bridges[i].slopeAngle = Math.atan2(g.rightY - g.leftY, g.width);
+      }
+    }
+  }
+
   function updateBridges(dt) {
     const candidate = findBestBridgeToTrigger();
     state.targetBridgeIndex = candidate && candidate.status === "inactive" ? candidate.index : null;
@@ -954,7 +993,7 @@
       if (rightWheel >= p.x && leftWheel <= p.x + p.width) {
         const surfaceY = p.y + CONFIG.CAR_ROAD_RIDE_HEIGHT;
         if (prevY <= surfaceY + 26) {
-          const candidate = { surfaceY, slopeAngle: 0, type: "platform", id: p.id };
+          const candidate = { surfaceY, slopeAngle: 0, type: "platform", id: p.id, platform: p };
           if (!bestSupport || candidate.surfaceY < bestSupport.surfaceY) {
             bestSupport = candidate;
           }
@@ -1150,6 +1189,9 @@
       c.grounded = true;
       c.surfaceType = support.type;
       c.activeBridgeIndex = support.type === "bridge" && support.bridge ? support.bridge.index : null;
+      if (support.type === "platform" && support.platform && support.platform.dx) {
+        c.x += support.platform.dx;
+      }
       if (support.type === "bridge" && support.bridge) {
         if (!support.bridge.carCrossed) {
           support.bridge.carCrossed = true;
@@ -1279,6 +1321,7 @@
 
     if (state.screen === "playing") {
       state.raceTime += dt;
+      updateMovingPlatforms(dt);
       updateBridges(dt);
       updateVehicle(dt);
 
