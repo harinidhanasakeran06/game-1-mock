@@ -412,43 +412,32 @@
 
   function updateStatusBadge() {
     if (!state.ui.screenStatus) return;
+    let nextText;
     if (state.screen === "title") {
-      state.ui.screenStatus.textContent = `${LEVEL_CONFIGS[state.level].name}`;
-      return;
+      nextText = `${LEVEL_CONFIGS[state.level].name}`;
+    } else if (state.screen === "paused") {
+      nextText = "PAUSED • P / ESC TO RESUME";
+    } else if (state.screen === "won") {
+      nextText = "FINISH! • R / ENTER TO REPLAY";
+    } else if (state.screen === "lost") {
+      nextText = "CRASHED • R / ENTER TO RETRY";
+    } else if (state.car.splashed) {
+      nextText = "WATER HAZARD • RESPAWNING";
+    } else if (state.car.braking) {
+      nextText = "BRAKING • S / ↓";
+    } else if (state.car.reversing) {
+      nextText = "REVERSE • A / ←";
+    } else if (state.car.boosting) {
+      nextText = "NITRO BOOST • ACTIVE";
+    } else if (!state.car.grounded) {
+      nextText = "AIRBORNE • MIND THE GAP";
+    } else {
+      nextText = "DRIVING • WASD / ARROWS";
     }
-    if (state.screen === "paused") {
-      state.ui.screenStatus.textContent = "PAUSED • P / ESC TO RESUME";
-      return;
+    if (state.ui._lastStatusText !== nextText) {
+      state.ui._lastStatusText = nextText;
+      state.ui.screenStatus.textContent = nextText;
     }
-    if (state.screen === "won") {
-      state.ui.screenStatus.textContent = "FINISH! • R / ENTER TO REPLAY";
-      return;
-    }
-    if (state.screen === "lost") {
-      state.ui.screenStatus.textContent = "CRASHED • R / ENTER TO RETRY";
-      return;
-    }
-    if (state.car.splashed) {
-      state.ui.screenStatus.textContent = "WATER HAZARD • RESPAWNING";
-      return;
-    }
-    if (state.car.braking) {
-      state.ui.screenStatus.textContent = "BRAKING • S / ↓";
-      return;
-    }
-    if (state.car.reversing) {
-      state.ui.screenStatus.textContent = "REVERSE • A / ←";
-      return;
-    }
-    if (state.car.boosting) {
-      state.ui.screenStatus.textContent = "NITRO BOOST • ACTIVE";
-      return;
-    }
-    if (!state.car.grounded) {
-      state.ui.screenStatus.textContent = "AIRBORNE • MIND THE GAP";
-      return;
-    }
-    state.ui.screenStatus.textContent = "DRIVING • WASD / ARROWS";
   }
 
   function showNotice(text, duration = 1.6) {
@@ -565,24 +554,50 @@
     );
     const totalMeters = Math.round((TRACK.finishX - TRACK.carSpawnX) / CONFIG.PIXELS_PER_METER);
 
+    const cache = state.ui._hudCache || (state.ui._hudCache = {});
+
     if (state.ui.hudLevel) {
-      state.ui.hudLevel.textContent = formatNumber(state.level, 2);
+      const val = formatNumber(state.level, 2);
+      if (cache.level !== val) {
+        cache.level = val;
+        state.ui.hudLevel.textContent = val;
+      }
     }
     if (state.ui.hudTime) {
       const displayTime = state.levelTimeLeft !== null ? state.levelTimeLeft : state.raceTime;
-      state.ui.hudTime.innerHTML = `${Math.max(0, displayTime).toFixed(1)}<small>s</small>`;
+      const val = `${Math.max(0, displayTime).toFixed(1)}<small>s</small>`;
+      if (cache.time !== val) {
+        cache.time = val;
+        state.ui.hudTime.innerHTML = val;
+      }
     }
     if (state.ui.hudDistance) {
-      state.ui.hudDistance.innerHTML = `${formatNumber(Math.min(distanceMeters, totalMeters), 4)}<small>m</small>`;
+      const val = `${formatNumber(Math.min(distanceMeters, totalMeters), 4)}<small>m</small>`;
+      if (cache.distance !== val) {
+        cache.distance = val;
+        state.ui.hudDistance.innerHTML = val;
+      }
     }
     if (state.ui.hudSpeed) {
-      state.ui.hudSpeed.innerHTML = `${Math.round(Math.abs(state.car.speedKmh))}<small>km/h</small>`;
+      const val = `${Math.round(Math.abs(state.car.speedKmh))}<small>km/h</small>`;
+      if (cache.speed !== val) {
+        cache.speed = val;
+        state.ui.hudSpeed.innerHTML = val;
+      }
     }
     if (state.ui.hudScore) {
-      state.ui.hudScore.textContent = formatNumber(state.score, 5);
+      const val = formatNumber(state.score, 5);
+      if (cache.score !== val) {
+        cache.score = val;
+        state.ui.hudScore.textContent = val;
+      }
     }
     if (state.ui.hudBest) {
-      state.ui.hudBest.textContent = formatNumber(state.bestScore, 5);
+      const val = formatNumber(state.bestScore, 5);
+      if (cache.best !== val) {
+        cache.best = val;
+        state.ui.hudBest.textContent = val;
+      }
     }
   }
 
@@ -3223,7 +3238,7 @@
 
       if (isBridge && !event.repeat) {
         triggerNearestBridge();
-      } else if (/^[1-5]$/.test(key) && !event.repeat) {
+      } else if (/^[1-9]$/.test(key) && !event.repeat) {
         triggerBridgeByNumber(Number(key));
       } else if (isRight) {
         state.keys.right = true;
@@ -3248,8 +3263,6 @@
         } else {
           resetVehicle(false);
         }
-      } else if ((code === "Escape" || key === "Escape") && state.screen === "playing") {
-        setScreen("title");
       }
     });
 
