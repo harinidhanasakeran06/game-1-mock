@@ -180,13 +180,16 @@
     lastTimestamp: 0,
     elapsed: 0,
     rafId: null,
-    screen: "title", // "title" | "playing"
+    screen: "title", // "title" | "playing" | "paused" | "won" | "lost"
     soundEnabled: true,
     cameraX: 0,
     targetCameraX: 0,
     cameraOverrideX: null, // Used briefly if user clicks the minimap to peek ahead
     bestScore: 0,
     score: 0,
+    raceTime: 0,
+    bridgesCrossed: 0,
+    bonusScore: 0,
     noticeText: "",
     noticeTimer: 0,
     particles: [],
@@ -334,6 +337,18 @@
       state.ui.screenStatus.textContent = "VEHICLE READY • START GRID";
       return;
     }
+    if (state.screen === "paused") {
+      state.ui.screenStatus.textContent = "PAUSED • P / ESC TO RESUME";
+      return;
+    }
+    if (state.screen === "won") {
+      state.ui.screenStatus.textContent = "FINISH! • R / ENTER TO REPLAY";
+      return;
+    }
+    if (state.screen === "lost") {
+      state.ui.screenStatus.textContent = "CRASHED • R / ENTER TO RETRY";
+      return;
+    }
     if (state.car.splashed) {
       state.ui.screenStatus.textContent = "WATER HAZARD • RESPAWNING";
       return;
@@ -383,6 +398,9 @@
     c.speedKmh = 0;
     c.hitWallFlash = 0;
     state.score = 0;
+    state.raceTime = 0;
+    state.bridgesCrossed = 0;
+    state.bonusScore = 0;
     state.cameraOverrideX = null;
     state.targetCameraX = 0;
     state.particles.length = 0;
@@ -393,6 +411,47 @@
       showNotice("RESET TO START", 1.0);
     }
     updateStatusBadge();
+  }
+
+  function triggerWinState() {
+    if (state.screen !== "playing") return;
+    state.screen = "won";
+    state.bonusScore += 500;
+    state.score += 500;
+    if (state.score > state.bestScore) state.bestScore = state.score;
+    state.car.boosting = false;
+    state.car.throttleActive = false;
+    for (let i = 0; i < 28; i++) {
+      spawnParticle(
+        state.car.x + (Math.random() - 0.5) * 140,
+        state.car.y - 40,
+        (Math.random() - 0.5) * 260,
+        -180 - Math.random() * 240,
+        4 + Math.random() * 4,
+        0.9 + Math.random() * 0.5,
+        i % 3 === 0 ? "#fde047" : i % 3 === 1 ? "#38bdf8" : "#4ade80",
+        420
+      );
+    }
+    triggerCameraShake(3.5, 0.2);
+    updateStatusBadge();
+  }
+
+  function triggerLossState() {
+    if (state.screen !== "playing") return;
+    state.screen = "lost";
+    state.car.splashed = true;
+    state.car.surfaceType = "water";
+    state.car.activeBridgeIndex = null;
+    state.car.vx = 0;
+    state.car.vy = 0;
+    spawnWaterSplash(state.car.x, CONFIG.WATER_Y + 26);
+    triggerCameraShake(5.5, 0.28);
+    updateStatusBadge();
+  }
+
+  function formatNumber(value, width) {
+    return String(Math.floor(Math.max(0, value))).padStart(width, "0");
   }
 
   function setScreen(nextScreen) {
@@ -406,15 +465,13 @@
     if (isTitle) {
       resetVehicle(true);
       state.noticeTimer = 0;
-    } else {
+    } else if (nextScreen === "playing") {
       state.cameraOverrideX = null;
-      showNotice("GO!", 1.1);
+      if (state.raceTime === 0) {
+        showNotice("GO!", 1.1);
+      }
     }
     updateStatusBadge();
-  }
-
-  function formatNumber(value, width) {
-    return String(Math.floor(Math.max(0, value))).padStart(width, "0");
   }
 
   function updateHudReadout() {
@@ -982,6 +1039,7 @@
     state.controlsActive.boost = c.boosting;
 
     // Integrate position
+    const prevX = c.x;
     const prevY = c.y;
     c.x += c.vx * dt;
     c.y += c.vy * dt;
@@ -1014,11 +1072,47 @@
       c.y = support.surfaceY;
       c.vy = 0;
       c.grounded = true;
+      c.surfaceType = support.type;
+      c.activeBridgeIndex = support.type === "bridge" && support.bridge ? support.bridge.index : null;
       if (support.type === "bridge" && support.bridge) {
-        support.bridge.carCrossed = true;
+        if (!support.bridge.carCrossed) {
+          support.bridge.carCrossed = true;
+          state.bridgesCrossed += 1;
+          state.bonusScore += 250;
+          state.score += 250;
+          if (state.score > state.bestScore) state.bestScore = state.score;
+          spawnFloatingText(
+            c.x,
+            c.y - 54,
+            `+250 BRIDGE ${support.bridge.index}`,
+            "#4ade80",
+            1.1
+          );
+        }
       }
     } else if (!support) {
       c.grounded = false;
+      c.surfaceType = "air";
+      c.activeBridgeIndex = null;
+
+      // Side abutment collision: prevent a falling car from tunneling into platform sides
+      for (const p of TRACK.platforms) {
+        const deckSurfaceY = p.y + CONFIG.CAR_ROAD_RIDE_HEIGHT;
+        const deckBottomY = p.y + CONFIG.ROAD_HEIGHT + CONFIG.GIRDER_HEIGHT + 16;
+        if (c.y > deckSurfaceY + 28 && c.y - 26 < deckBottomY) {
+          const hitRightEdge = prevX <= p.x - 28 && c.x + 28 >= p.x && c.vx > 0;
+          const hitLeftEdge = prevX >= p.x + p.width + 28 && c.x - 28 <= p.x + p.width && c.vx < 0;
+          if (hitRightEdge) {
+            c.x = p.x - 28;
+            c.vx = -Math.max(40, Math.abs(c.vx) * 0.25);
+            spawnWallSparks(p.x, c.y - 8, -1);
+          } else if (hitLeftEdge) {
+            c.x = p.x + p.width + 28;
+            c.vx = Math.max(40, Math.abs(c.vx) * 0.25);
+            spawnWallSparks(p.x + p.width, c.y - 8, 1);
+          }
+        }
+      }
     }
 
     // Upper vertical safety ceiling
@@ -1027,15 +1121,15 @@
       if (c.vy < 0) c.vy = 0;
     }
 
-    // Check water hazard splash below deck
+    // Check water hazard splash -> LOST state
     if (!c.grounded && c.y > CONFIG.WATER_Y + 34) {
-      c.splashed = true;
-      c.respawnTimer = CONFIG.SPLASH_RESPAWN_DELAY;
-      c.vx = 0;
-      c.vy = 0;
-      spawnWaterSplash(c.x, CONFIG.WATER_Y + 26);
-      showNotice("SPLASH! MIND THE GAP", CONFIG.SPLASH_RESPAWN_DELAY);
-      updateStatusBadge();
+      triggerLossState();
+      return;
+    }
+
+    // Check finish line crossing -> WON state
+    if (c.x >= TRACK.finishX) {
+      triggerWinState();
       return;
     }
 
@@ -1061,7 +1155,7 @@
     if (c.x > c.maxXReached) {
       c.maxXReached = c.x;
       const distMeters = Math.max(0, (c.maxXReached - TRACK.carSpawnX) / CONFIG.PIXELS_PER_METER);
-      state.score = Math.round(distMeters * 10);
+      state.score = Math.round(distMeters * 10) + state.bonusScore;
       if (state.score > state.bestScore) {
         state.bestScore = state.score;
       }
@@ -1108,6 +1202,7 @@
     }
 
     if (state.screen === "playing") {
+      state.raceTime += dt;
       updateBridges(dt);
       updateVehicle(dt);
 
@@ -2634,6 +2729,95 @@
     drawActiveBridgeTimers(ctx);
     drawNoticeBanner(ctx);
     drawTrackMinimap(ctx);
+    drawGameStateOverlay(ctx);
+  }
+
+  function drawGameStateOverlay(ctx) {
+    if (state.screen !== "paused" && state.screen !== "won" && state.screen !== "lost") {
+      return;
+    }
+
+    const isWon = state.screen === "won";
+    const isLost = state.screen === "lost";
+    const accent = isWon ? "#4ade80" : isLost ? "#ef4444" : "#38bdf8";
+    const title = isWon ? "RACE COMPLETE!" : isLost ? "SPLASH! RACE OVER" : "PAUSED";
+    const subtitle = isWon
+      ? "You conquered every bridge crossing!"
+      : isLost
+        ? "Activate the bridge before crossing the gap."
+        : "Press P or Esc to resume driving.";
+    const actionLabel = isWon ? "RACE AGAIN  [R]" : isLost ? "RETRY  [R]" : "RESUME  [P]";
+
+    const cardW = 420;
+    const cardH = 228;
+    const cardX = (CONFIG.WIDTH - cardW) / 2;
+    const cardY = (CONFIG.HEIGHT - cardH) / 2 - 28;
+
+    ctx.save();
+    ctx.fillStyle = "rgba(5, 10, 22, 0.56)";
+    ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+
+    ctx.fillStyle = "rgba(10, 18, 36, 0.92)";
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(cardX, cardY, cardW, cardH, 16);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    ctx.font = '900 32px "Segoe UI", system-ui, sans-serif';
+    ctx.fillStyle = accent;
+    ctx.fillText(title, CONFIG.WIDTH / 2, cardY + 48);
+
+    ctx.font = '500 14px "Segoe UI", system-ui, sans-serif';
+    ctx.fillStyle = "#cbd5e1";
+    ctx.fillText(subtitle, CONFIG.WIDTH / 2, cardY + 80);
+
+    // Compact summary metrics
+    const distMeters = Math.max(0, Math.round((state.car.x - TRACK.carSpawnX) / CONFIG.PIXELS_PER_METER));
+    const stats = [
+      { label: "SCORE", value: `${state.score}` },
+      { label: "BEST", value: `${state.bestScore}` },
+      { label: "TIME", value: `${state.raceTime.toFixed(1)}s` },
+      { label: "BRIDGES", value: `${state.bridgesCrossed}/${TRACK.gaps.length}` },
+    ];
+    const statW = 86;
+    const startSX = CONFIG.WIDTH / 2 - (stats.length * statW) / 2 + statW / 2;
+    for (let i = 0; i < stats.length; i++) {
+      const sx = startSX + i * statW;
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = '700 10px "Cascadia Mono", Consolas, monospace';
+      ctx.fillText(stats[i].label, sx, cardY + 116);
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = '800 16px "Cascadia Mono", Consolas, monospace';
+      ctx.fillText(stats[i].value, sx, cardY + 136);
+    }
+
+    // Distance note for lost screen
+    if (isLost) {
+      ctx.fillStyle = "#fca5a5";
+      ctx.font = '600 11px "Cascadia Mono", Consolas, monospace';
+      ctx.fillText(`Distance Reached: ${distMeters}m`, CONFIG.WIDTH / 2, cardY + 158);
+    }
+
+    // Action pill button
+    const btnW = 210;
+    const btnH = 38;
+    const btnX = CONFIG.WIDTH / 2 - btnW / 2;
+    const btnY = cardY + 174;
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.roundRect(btnX, btnY, btnW, btnH, 10);
+    ctx.fill();
+
+    ctx.fillStyle = "#081229";
+    ctx.font = '900 13px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText(actionLabel, CONFIG.WIDTH / 2, btnY + btnH / 2 + 0.5);
+
+    ctx.restore();
   }
 
   function gameLoop(timestamp) {
@@ -2727,10 +2911,40 @@
       const isDown = code === "ArrowDown" || code === "KeyS" || key === "s" || key === "S";
       const isBoost = code === "Space" || key === " ";
       const isBridge = code === "KeyE" || code === "KeyB" || key === "e" || key === "E" || key === "b" || key === "B";
+      const isPause = code === "KeyP" || key === "p" || key === "P";
       const isReset = code === "KeyR" || key === "r" || key === "R";
 
       if (isRight || isLeft || isUp || isDown || isBoost) {
         event.preventDefault();
+      }
+
+      if ((isPause || code === "Escape" || key === "Escape") && !event.repeat) {
+        if (state.screen === "playing") {
+          setScreen("paused");
+        } else if (state.screen === "paused") {
+          setScreen("playing");
+        } else if (state.screen === "won" || state.screen === "lost") {
+          setScreen("title");
+        }
+        return;
+      }
+
+      if (state.screen === "paused") {
+        if ((code === "Enter" || key === "Enter" || isBoost) && !event.repeat) {
+          setScreen("playing");
+        } else if (isReset && !event.repeat) {
+          resetVehicle(false);
+          setScreen("playing");
+        }
+        return;
+      }
+
+      if (state.screen === "won" || state.screen === "lost") {
+        if ((code === "Enter" || key === "Enter" || isBoost || isReset) && !event.repeat) {
+          resetVehicle(true);
+          setScreen("playing");
+        }
+        return;
       }
 
       if (isBridge && !event.repeat) {
