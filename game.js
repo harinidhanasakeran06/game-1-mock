@@ -153,6 +153,7 @@
       bridgeActiveTime: 4.5,
       bridgeWarningTime: 1.5,
       bridgeCooldownTime: 1.2,
+      timeLimit: 38,
     },
   };
 
@@ -240,6 +241,8 @@
     bestScore: 0,
     score: 0,
     raceTime: 0,
+    levelTimeLeft: null,
+    lossReason: "water",
     bridgesCrossed: 0,
     bonusScore: 0,
     noticeText: "",
@@ -475,6 +478,8 @@
     c.hitWallFlash = 0;
     state.score = 0;
     state.raceTime = 0;
+    state.levelTimeLeft = LEVEL_CONFIGS[state.level].timeLimit || null;
+    state.lossReason = "water";
     state.bridgesCrossed = 0;
     state.bonusScore = 0;
     state.cameraOverrideX = null;
@@ -513,15 +518,18 @@
     updateStatusBadge();
   }
 
-  function triggerLossState() {
+  function triggerLossState(reason = "water") {
     if (state.screen !== "playing") return;
     state.screen = "lost";
-    state.car.splashed = true;
-    state.car.surfaceType = "water";
-    state.car.activeBridgeIndex = null;
+    state.lossReason = reason;
     state.car.vx = 0;
     state.car.vy = 0;
-    spawnWaterSplash(state.car.x, CONFIG.WATER_Y + 26);
+    if (reason === "water") {
+      state.car.splashed = true;
+      state.car.surfaceType = "water";
+      state.car.activeBridgeIndex = null;
+      spawnWaterSplash(state.car.x, CONFIG.WATER_Y + 26);
+    }
     triggerCameraShake(5.5, 0.28);
     updateStatusBadge();
   }
@@ -1321,6 +1329,14 @@
 
     if (state.screen === "playing") {
       state.raceTime += dt;
+      if (state.levelTimeLeft !== null) {
+        state.levelTimeLeft -= dt;
+        if (state.levelTimeLeft <= 0) {
+          state.levelTimeLeft = 0;
+          triggerLossState("timeout");
+          return;
+        }
+      }
       updateMovingPlatforms(dt);
       updateBridges(dt);
       updateVehicle(dt);
@@ -2906,10 +2922,39 @@
     ctx.restore();
 
     drawAtmosphere(ctx);
+    drawLevelCountdown(ctx);
     drawActiveBridgeTimers(ctx);
     drawNoticeBanner(ctx);
     drawTrackMinimap(ctx);
     drawGameStateOverlay(ctx);
+  }
+
+  function drawLevelCountdown(ctx) {
+    if (state.screen !== "playing" || state.levelTimeLeft === null) return;
+    const t = Math.max(0, state.levelTimeLeft);
+    const urgent = t <= 10;
+    const pulse = urgent ? 0.65 + 0.35 * Math.sin(state.elapsed * 12) : 1;
+
+    const w = 136;
+    const h = 30;
+    const x = CONFIG.WIDTH - w - 24;
+    const y = 80;
+
+    ctx.save();
+    ctx.fillStyle = "rgba(9, 17, 34, 0.86)";
+    ctx.strokeStyle = urgent ? `rgba(239, 68, 68, ${pulse.toFixed(3)})` : "rgba(245, 158, 11, 0.85)";
+    ctx.lineWidth = urgent ? 2 : 1.3;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = '800 13px "Cascadia Mono", Consolas, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = urgent ? "#fca5a5" : "#fde047";
+    ctx.fillText(`TIME ${t.toFixed(1)}s`, x + w / 2, y + h / 2 + 0.5);
+    ctx.restore();
   }
 
   function drawGameStateOverlay(ctx) {
@@ -2920,13 +2965,21 @@
     const isWon = state.screen === "won";
     const isLost = state.screen === "lost";
     const accent = isWon ? "#4ade80" : isLost ? "#ef4444" : "#38bdf8";
-    const title = isWon ? `LEVEL ${state.level} COMPLETE!` : isLost ? "SPLASH! RACE OVER" : "PAUSED";
+    const title = isWon
+      ? `LEVEL ${state.level} COMPLETE!`
+      : isLost
+        ? state.lossReason === "timeout"
+          ? "TIME'S UP!"
+          : "SPLASH! RACE OVER"
+        : "PAUSED";
     const subtitle = isWon
       ? state.level === 1
         ? `All ${TRACK.gaps.length} gaps cleared! Press N for Level 2.`
         : `You conquered all ${TRACK.gaps.length} Skyline Rush gaps!`
       : isLost
-        ? "Activate the bridge before crossing the gap."
+        ? state.lossReason === "timeout"
+          ? "Reach the finish line before time runs out."
+          : "Activate the bridge before crossing the gap."
         : "Press P or Esc to resume driving.";
     const actionLabel = isWon
       ? state.level === 1
