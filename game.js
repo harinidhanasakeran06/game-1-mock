@@ -2979,6 +2979,19 @@
     ctx.restore();
   }
 
+  function getOverlayButtonRect() {
+    const cardH = 228;
+    const cardY = (CONFIG.HEIGHT - cardH) / 2 - 28;
+    const btnW = 210;
+    const btnH = 38;
+    return {
+      x: CONFIG.WIDTH / 2 - btnW / 2,
+      y: cardY + 174,
+      w: btnW,
+      h: btnH,
+    };
+  }
+
   function drawGameStateOverlay(ctx) {
     if (state.screen !== "paused" && state.screen !== "won" && state.screen !== "lost") {
       return;
@@ -3067,18 +3080,15 @@
     }
 
     // Action pill button
-    const btnW = 210;
-    const btnH = 38;
-    const btnX = CONFIG.WIDTH / 2 - btnW / 2;
-    const btnY = cardY + 174;
+    const btn = getOverlayButtonRect();
     ctx.fillStyle = accent;
     ctx.beginPath();
-    ctx.roundRect(btnX, btnY, btnW, btnH, 10);
+    ctx.roundRect(btn.x, btn.y, btn.w, btn.h, 10);
     ctx.fill();
 
     ctx.fillStyle = "#081229";
     ctx.font = '900 13px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText(actionLabel, CONFIG.WIDTH / 2, btnY + btnH / 2 + 0.5);
+    ctx.fillText(actionLabel, CONFIG.WIDTH / 2, btn.y + btn.h / 2 + 0.5);
 
     ctx.restore();
   }
@@ -3161,10 +3171,27 @@
       });
     }
 
-    // Clicking the minimap peeks at any section of the track until the player drives again
+    // Clicking the canvas handles overlay action buttons (Paused / Won / Lost) and minimap peeking
     if (state.canvas) {
       state.canvas.addEventListener("pointerdown", (event) => {
         const pt = getCanvasLogicalPoint(event);
+
+        if (state.screen === "paused" || state.screen === "won" || state.screen === "lost") {
+          const btn = getOverlayButtonRect();
+          if (pt.x >= btn.x && pt.x <= btn.x + btn.w && pt.y >= btn.y && pt.y <= btn.y + btn.h) {
+            if (state.screen === "paused") {
+              setScreen("playing");
+            } else if (state.screen === "won" && state.level === 1) {
+              loadLevel(2);
+              setScreen("playing");
+            } else {
+              resetVehicle(true);
+              setScreen("playing");
+            }
+            return;
+          }
+        }
+
         const map = getMinimapRect();
         if (
           pt.x >= map.x &&
