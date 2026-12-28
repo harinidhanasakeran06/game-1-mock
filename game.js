@@ -1,21 +1,124 @@
 (() => {
   "use strict";
 
-  // Core logical canvas & scene configuration
+  // =========================================================================
+  // Core Configuration
+  // =========================================================================
   const CONFIG = Object.freeze({
     TITLE: "G0069: Bridge Racer",
     WIDTH: 1280,
     HEIGHT: 720,
     MAX_DT: 0.05,
-    HORIZON_Y: 432,
-    DECK_Y: 500,
+    HORIZON_Y: 424,
+    WATER_Y: 576,
     ROAD_HEIGHT: 46,
-    WATER_Y: 582,
-    IDLE_SPEED_KMH: 88,
-    CRUISE_SPEED_KMH: 196,
+    GIRDER_HEIGHT: 30,
+    PIXELS_PER_METER: 10,
+    CAMERA_PAN_SPEED: 680,
+    TOUR_SPEED: 220,
   });
 
-  // Centralized state (ready to expand with physics/gameplay in Phase 3+)
+  // =========================================================================
+  // Racing Track Blueprint (World Coordinates)
+  // Designed with explicit road platforms, starting grid, finish line,
+  // and open water gaps between platforms for the bridge-crossing challenge.
+  // =========================================================================
+  const PLATFORMS = [
+    {
+      id: "start",
+      label: "START DECK",
+      x: 0,
+      width: 650,
+      y: 500,
+      type: "start",
+      startLineX: 250,
+      lampSpacing: 170,
+    },
+    {
+      id: "mid-1",
+      label: "SPAN ALPHA",
+      x: 830,
+      width: 590,
+      y: 500,
+      type: "road",
+      lampSpacing: 180,
+    },
+    {
+      id: "mid-2",
+      label: "HIGH OVERPASS",
+      x: 1630,
+      width: 640,
+      y: 472,
+      type: "road",
+      hasTower: true,
+      lampSpacing: 190,
+    },
+    {
+      id: "mid-3",
+      label: "COASTAL STRAIGHT",
+      x: 2510,
+      width: 620,
+      y: 512,
+      type: "road",
+      lampSpacing: 180,
+    },
+    {
+      id: "mid-4",
+      label: "SKYWAY APPROACH",
+      x: 3350,
+      width: 630,
+      y: 484,
+      type: "road",
+      hasTower: true,
+      lampSpacing: 190,
+    },
+    {
+      id: "finish",
+      label: "FINISH DECK",
+      x: 4220,
+      width: 780,
+      y: 484,
+      type: "finish",
+      finishLineX: 4610,
+      lampSpacing: 175,
+    },
+  ];
+
+  // Derive gaps directly from consecutive platforms so track geometry stays coupled
+  const GAPS = [];
+  for (let i = 0; i < PLATFORMS.length - 1; i++) {
+    const left = PLATFORMS[i];
+    const right = PLATFORMS[i + 1];
+    const gapX = left.x + left.width;
+    const gapWidth = right.x - gapX;
+    GAPS.push({
+      index: i + 1,
+      x: gapX,
+      width: gapWidth,
+      leftY: left.y,
+      rightY: right.y,
+      spanMeters: Math.round(gapWidth / CONFIG.PIXELS_PER_METER),
+      elevationDelta: Math.round((left.y - right.y) / 2),
+    });
+  }
+
+  const LAST_PLATFORM = PLATFORMS[PLATFORMS.length - 1];
+  const TRACK = Object.freeze({
+    platforms: PLATFORMS,
+    gaps: GAPS,
+    totalWidth: LAST_PLATFORM.x + LAST_PLATFORM.width,
+    startX: PLATFORMS[0].startLineX,
+    finishX: LAST_PLATFORM.finishLineX,
+    carSpawnX: 335,
+    maxCameraX: Math.max(0, LAST_PLATFORM.x + LAST_PLATFORM.width - CONFIG.WIDTH),
+  });
+
+  // Expose read-only track blueprint for inspection & future gameplay phases
+  window.BRIDGE_RACER_TRACK = TRACK;
+
+  // =========================================================================
+  // Centralized Game State
+  // =========================================================================
   const state = {
     canvas: null,
     ctx: null,
@@ -24,12 +127,22 @@
     running: false,
     lastTimestamp: 0,
     elapsed: 0,
-    scrollDistance: 0,
-    currentSpeed: CONFIG.IDLE_SPEED_KMH,
-    targetSpeed: CONFIG.IDLE_SPEED_KMH,
     rafId: null,
-    screen: "title", // "title" | "cruise-preview"
+    screen: "title", // "title" | "track-preview"
+    autoTour: false,
+    tourDir: 1,
     soundEnabled: true,
+    cameraX: 0,
+    targetCameraX: 0,
+    keys: {
+      left: false,
+      right: false,
+    },
+    car: {
+      x: TRACK.carSpawnX,
+      y: PLATFORMS[0].y + 32,
+      speedKmh: 0,
+    },
     ui: {
       titleOverlay: null,
       btnReady: null,
@@ -43,20 +156,19 @@
     },
   };
 
-  // Deterministic scenery data for crisp, reproducible frames
+  // Deterministic scenery layers
   const SCENE_DATA = {
-    stars: createStars(58),
+    stars: createStars(60),
     clouds: [
-      { x: 140, y: 122, scale: 1.15, speed: 6 },
-      { x: 480, y: 88, scale: 0.85, speed: 4.5 },
-      { x: 820, y: 146, scale: 1.25, speed: 7 },
-      { x: 1120, y: 108, scale: 0.95, speed: 5.2 },
-      { x: 300, y: 195, scale: 0.72, speed: 8.5 },
-      { x: 960, y: 215, scale: 0.78, speed: 9.2 },
+      { x: 140, y: 118, scale: 1.15, speed: 6 },
+      { x: 480, y: 84, scale: 0.85, speed: 4.5 },
+      { x: 820, y: 142, scale: 1.25, speed: 7 },
+      { x: 1120, y: 104, scale: 0.95, speed: 5.2 },
+      { x: 300, y: 192, scale: 0.72, speed: 8.5 },
+      { x: 960, y: 210, scale: 0.78, speed: 9.2 },
     ],
     cityLeft: createCityBlocks(0, 470, 14, 17),
     cityRight: createCityBlocks(820, 1280, 13, 41),
-    towerXs: [275, 1005],
   };
 
   function createStars(count) {
@@ -106,10 +218,13 @@
     return blocks;
   }
 
-  /**
-   * Scales the canvas backing store cleanly for HiDPI displays while preserving
-   * logical 1280×720 coordinates.
-   */
+  function clamp(value, min, max) {
+    return Math.min(Math.max(value, min), max);
+  }
+
+  // =========================================================================
+  // Canvas Sizing & View State
+  // =========================================================================
   function resizeCanvas() {
     if (!state.canvas || !state.ctx) return;
 
@@ -124,13 +239,14 @@
 
   function updateStatusBadge() {
     if (!state.ui.screenStatus) return;
-    const modeLabel = state.screen === "title" ? "SCREEN READY" : "TRACK PREVIEW";
-    state.ui.screenStatus.textContent = `${modeLabel} • ${CONFIG.WIDTH}×${CONFIG.HEIGHT}`;
+    if (state.screen === "title") {
+      state.ui.screenStatus.textContent = `TRACK READY • ${TRACK.gaps.length} GAPS`;
+      return;
+    }
+    const mode = state.autoTour ? "TRACK TOUR" : "MANUAL PAN";
+    state.ui.screenStatus.textContent = `${mode} • ${Math.round(TRACK.totalWidth / CONFIG.PIXELS_PER_METER)}m`;
   }
 
-  /**
-   * Switches between the title screen and the unobstructed track preview.
-   */
   function setScreen(nextScreen) {
     state.screen = nextScreen;
     const isTitle = nextScreen === "title";
@@ -138,44 +254,77 @@
     if (state.ui.titleOverlay) {
       state.ui.titleOverlay.classList.toggle("is-hidden", !isTitle);
     }
-    state.targetSpeed = isTitle ? CONFIG.IDLE_SPEED_KMH : CONFIG.CRUISE_SPEED_KMH;
+
+    if (isTitle) {
+      state.autoTour = false;
+      state.targetCameraX = 0;
+    } else {
+      state.autoTour = true;
+      state.tourDir = 1;
+    }
     updateStatusBadge();
   }
 
   function formatNumber(value, width) {
-    return String(Math.floor(value)).padStart(width, "0");
+    return String(Math.floor(Math.max(0, value))).padStart(width, "0");
   }
 
   function updateHudReadout() {
-    if (state.ui.hudSpeed) {
-      state.ui.hudSpeed.innerHTML = `${Math.round(state.currentSpeed)}<small>km/h</small>`;
+    // Show camera center progress in meters along the track (relative to start line)
+    const viewMeters = Math.max(
+      0,
+      Math.round((state.cameraX + CONFIG.WIDTH * 0.25 - TRACK.startX) / CONFIG.PIXELS_PER_METER)
+    );
+    const totalMeters = Math.round((TRACK.finishX - TRACK.startX) / CONFIG.PIXELS_PER_METER);
+
+    if (state.ui.hudDistance) {
+      state.ui.hudDistance.innerHTML = `${formatNumber(Math.min(viewMeters, totalMeters), 4)}<small>m</small>`;
     }
-    if (state.screen === "cruise-preview") {
-      if (state.ui.hudDistance) {
-        state.ui.hudDistance.innerHTML = `${formatNumber(state.scrollDistance * 0.08, 4)}<small>m</small>`;
-      }
-      if (state.ui.hudScore) {
-        state.ui.hudScore.textContent = formatNumber(state.scrollDistance * 0.45, 5);
-      }
+    if (state.ui.hudSpeed) {
+      state.ui.hudSpeed.innerHTML = `${Math.round(state.car.speedKmh)}<small>km/h</small>`;
     }
   }
 
-  /**
-   * Advances simulation timers, parallax scroll, and smooth showcase speed.
-   */
+  // =========================================================================
+  // Update Loop
+  // =========================================================================
   function update(dt) {
     state.elapsed += dt;
-    state.currentSpeed += (state.targetSpeed - state.currentSpeed) * Math.min(1, dt * 3.5);
-    const pxPerSecond = state.currentSpeed * 4.4;
-    state.scrollDistance += pxPerSecond * dt;
+
+    if (state.screen === "track-preview") {
+      const manualInput = (state.keys.right ? 1 : 0) - (state.keys.left ? 1 : 0);
+      if (manualInput !== 0) {
+        state.autoTour = false;
+        state.targetCameraX = clamp(
+          state.targetCameraX + manualInput * CONFIG.CAMERA_PAN_SPEED * dt,
+          0,
+          TRACK.maxCameraX
+        );
+        updateStatusBadge();
+      } else if (state.autoTour) {
+        state.targetCameraX += state.tourDir * CONFIG.TOUR_SPEED * dt;
+        if (state.targetCameraX >= TRACK.maxCameraX) {
+          state.targetCameraX = TRACK.maxCameraX;
+          state.tourDir = -1;
+        } else if (state.targetCameraX <= 0) {
+          state.targetCameraX = 0;
+          state.tourDir = 1;
+        }
+      }
+    } else {
+      state.targetCameraX = 0;
+    }
+
+    // Smooth camera follow
+    const smooth = 1 - Math.exp(-8 * dt);
+    state.cameraX += (state.targetCameraX - state.cameraX) * smooth;
 
     updateHudReadout();
   }
 
   // =========================================================================
-  // Scene Rendering
+  // Background Scenery Rendering (with parallax tied to cameraX)
   // =========================================================================
-
   function drawSky(ctx) {
     const sky = ctx.createLinearGradient(0, 0, 0, CONFIG.HORIZON_Y);
     sky.addColorStop(0, "#081229");
@@ -186,7 +335,7 @@
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HORIZON_Y + 4);
 
-    // Twinkling upper-sky stars
+    // Upper-sky stars
     ctx.save();
     for (const s of SCENE_DATA.stars) {
       const alpha = 0.25 + 0.65 * (0.5 + 0.5 * Math.sin(state.elapsed * s.speed + s.phase));
@@ -197,13 +346,13 @@
     }
     ctx.restore();
 
-    // Setting sun glow on the horizon center
-    const sunX = CONFIG.WIDTH * 0.5;
+    // Horizon sun disc (subtle horizontal parallax)
+    const sunX = CONFIG.WIDTH * 0.5 - state.cameraX * 0.025 + 48;
     const sunY = CONFIG.HORIZON_Y - 12;
 
     const halo = ctx.createRadialGradient(sunX, sunY, 18, sunX, sunY, 290);
-    halo.addColorStop(0, "rgba(255, 236, 179, 0.85)");
-    halo.addColorStop(0.28, "rgba(251, 146, 60, 0.42)");
+    halo.addColorStop(0, "rgba(255, 236, 179, 0.82)");
+    halo.addColorStop(0.28, "rgba(251, 146, 60, 0.4)");
     halo.addColorStop(0.65, "rgba(234, 88, 12, 0.12)");
     halo.addColorStop(1, "rgba(234, 88, 12, 0)");
     ctx.fillStyle = halo;
@@ -211,35 +360,34 @@
     ctx.arc(sunX, sunY, 290, 0, Math.PI * 2);
     ctx.fill();
 
-    // Crisp retro-modern striped sun disc
     ctx.save();
     ctx.beginPath();
-    ctx.arc(sunX, sunY, 74, Math.PI, 0);
-    ctx.lineTo(sunX + 74, CONFIG.HORIZON_Y + 4);
-    ctx.lineTo(sunX - 74, CONFIG.HORIZON_Y + 4);
+    ctx.arc(sunX, sunY, 72, Math.PI, 0);
+    ctx.lineTo(sunX + 72, CONFIG.HORIZON_Y + 4);
+    ctx.lineTo(sunX - 72, CONFIG.HORIZON_Y + 4);
     ctx.closePath();
     ctx.clip();
 
-    const sunGrad = ctx.createLinearGradient(0, sunY - 74, 0, CONFIG.HORIZON_Y);
+    const sunGrad = ctx.createLinearGradient(0, sunY - 72, 0, CONFIG.HORIZON_Y);
     sunGrad.addColorStop(0, "#fef08a");
     sunGrad.addColorStop(0.55, "#fb923c");
     sunGrad.addColorStop(1, "#ef4444");
     ctx.fillStyle = sunGrad;
-    ctx.fillRect(sunX - 78, sunY - 78, 156, 100);
+    ctx.fillRect(sunX - 76, sunY - 76, 152, 98);
 
-    // Subtle horizon slice bands through lower sun
     ctx.fillStyle = "rgba(166, 76, 67, 0.5)";
     for (let i = 0; i < 4; i++) {
-      ctx.fillRect(sunX - 78, sunY - 30 + i * 10, 156, 2 + i * 0.6);
+      ctx.fillRect(sunX - 76, sunY - 28 + i * 10, 152, 2 + i * 0.6);
     }
     ctx.restore();
   }
 
   function drawClouds(ctx) {
     ctx.save();
+    const wrapW = CONFIG.WIDTH + 260;
     for (const c of SCENE_DATA.clouds) {
-      const wrapW = CONFIG.WIDTH + 260;
-      const x = ((c.x + state.elapsed * c.speed) % wrapW) - 130;
+      const rawX = c.x + state.elapsed * c.speed - state.cameraX * 0.08;
+      const x = (((rawX % wrapW) + wrapW) % wrapW) - 130;
       const y = c.y;
       const s = c.scale;
 
@@ -259,59 +407,71 @@
   }
 
   function drawMountains(ctx) {
-    // Distant ridge
+    // Distant ridge with soft parallax tiling
+    const farShift = -(state.cameraX * 0.12) % CONFIG.WIDTH;
     ctx.fillStyle = "#1c2440";
-    ctx.beginPath();
-    ctx.moveTo(0, CONFIG.HORIZON_Y);
-    const farPoints = [
-      [0, 392], [110, 355], [225, 384], [340, 344], [470, 392],
-      [600, 412], [720, 395], [840, 350], [975, 380], [1110, 338], [1280, 382],
-    ];
-    for (const [px, py] of farPoints) {
-      ctx.lineTo(px, py);
+    for (let rep = -1; rep <= 1; rep++) {
+      const ox = farShift + rep * CONFIG.WIDTH;
+      ctx.beginPath();
+      ctx.moveTo(ox, CONFIG.HORIZON_Y);
+      const pts = [
+        [0, 390], [120, 348], [240, 380], [360, 338], [490, 388],
+        [640, 408], [760, 390], [890, 344], [1020, 376], [1150, 334], [1280, 390],
+      ];
+      for (const [px, py] of pts) {
+        ctx.lineTo(ox + px, py);
+      }
+      ctx.lineTo(ox + CONFIG.WIDTH, CONFIG.HORIZON_Y + 4);
+      ctx.closePath();
+      ctx.fill();
     }
-    ctx.lineTo(CONFIG.WIDTH, CONFIG.HORIZON_Y + 4);
-    ctx.closePath();
-    ctx.fill();
 
-    // Closer headland silhouettes
+    // Closer headland ridge
+    const nearShift = -(state.cameraX * 0.22) % CONFIG.WIDTH;
     ctx.fillStyle = "#111a31";
-    ctx.beginPath();
-    ctx.moveTo(0, CONFIG.HORIZON_Y);
-    const nearPoints = [
-      [0, 415], [140, 392], [290, 418], [410, 428],
-      [870, 428], [1010, 404], [1145, 388], [1280, 410],
-    ];
-    for (const [px, py] of nearPoints) {
-      ctx.lineTo(px, py);
+    for (let rep = -1; rep <= 1; rep++) {
+      const ox = nearShift + rep * CONFIG.WIDTH;
+      ctx.beginPath();
+      ctx.moveTo(ox, CONFIG.HORIZON_Y);
+      const pts = [
+        [0, 412], [150, 388], [300, 414], [430, 424],
+        [860, 424], [1000, 398], [1140, 384], [1280, 412],
+      ];
+      for (const [px, py] of pts) {
+        ctx.lineTo(ox + px, py);
+      }
+      ctx.lineTo(ox + CONFIG.WIDTH, CONFIG.HORIZON_Y + 4);
+      ctx.closePath();
+      ctx.fill();
     }
-    ctx.lineTo(CONFIG.WIDTH, CONFIG.HORIZON_Y + 4);
-    ctx.closePath();
-    ctx.fill();
   }
 
   function drawSkyline(ctx) {
-    const drawGroup = (blocks) => {
+    const shift = -(state.cameraX * 0.28) % CONFIG.WIDTH;
+    const drawGroup = (blocks, offsetX) => {
       for (const b of blocks) {
+        const bx = b.x + offsetX;
+        if (bx + b.w < -20 || bx > CONFIG.WIDTH + 20) continue;
         const top = CONFIG.HORIZON_Y - b.h;
         ctx.fillStyle = "#0e172a";
-        ctx.fillRect(b.x, top, b.w, b.h + 4);
-
-        // Soft rim light on inner horizon-facing edge
+        ctx.fillRect(bx, top, b.w, b.h + 4);
         ctx.fillStyle = "rgba(251, 146, 60, 0.14)";
-        ctx.fillRect(b.x, top, b.w, 2);
+        ctx.fillRect(bx, top, b.w, 2);
 
         for (const win of b.windows) {
           ctx.fillStyle = win.warm
-            ? "rgba(253, 224, 71, 0.45)"
-            : "rgba(56, 189, 248, 0.3)";
-          ctx.fillRect(b.x + win.cx * b.w - 1.5, top + win.ry * b.h, 3, 4);
+            ? "rgba(253, 224, 71, 0.42)"
+            : "rgba(56, 189, 248, 0.28)";
+          ctx.fillRect(bx + win.cx * b.w - 1.5, top + win.ry * b.h, 3, 4);
         }
       }
     };
 
-    drawGroup(SCENE_DATA.cityLeft);
-    drawGroup(SCENE_DATA.cityRight);
+    for (let rep = 0; rep <= 1; rep++) {
+      const ox = shift + rep * CONFIG.WIDTH;
+      drawGroup(SCENE_DATA.cityLeft, ox);
+      drawGroup(SCENE_DATA.cityRight, ox);
+    }
   }
 
   function drawWater(ctx) {
@@ -320,395 +480,698 @@
 
     const water = ctx.createLinearGradient(0, waterTop, 0, CONFIG.HEIGHT);
     water.addColorStop(0, "#1f3a5f");
-    water.addColorStop(0.28, "#102845");
-    water.addColorStop(0.65, "#0a1c33");
-    water.addColorStop(1, "#06101f");
+    water.addColorStop(0.32, "#102845");
+    water.addColorStop(0.68, "#0a1c33");
+    water.addColorStop(1, "#050d1a");
     ctx.fillStyle = water;
     ctx.fillRect(0, waterTop, CONFIG.WIDTH, waterH);
 
-    // Warm sunset reflection shimmer down the water center
+    // Sun reflection path in water
+    const sunX = CONFIG.WIDTH * 0.5 - state.cameraX * 0.025 + 48;
     ctx.save();
     for (let i = 0; i < 24; i++) {
       const progress = i / 24;
       const y = waterTop + 6 + progress * (waterH - 16);
-      const halfW = (32 + progress * 145) * (0.85 + 0.15 * Math.sin(state.elapsed * 2.2 + i * 0.8));
+      const halfW = (30 + progress * 145) * (0.86 + 0.14 * Math.sin(state.elapsed * 2.2 + i * 0.8));
       const drift = Math.sin(state.elapsed * 1.5 + i * 1.1) * 14;
-      const alpha = (1 - progress * 0.72) * 0.46;
+      const alpha = (1 - progress * 0.72) * 0.42;
       ctx.fillStyle = i < 6
         ? `rgba(254, 240, 138, ${alpha.toFixed(3)})`
-        : `rgba(249, 115, 22, ${(alpha * 0.75).toFixed(3)})`;
-      ctx.fillRect(CONFIG.WIDTH / 2 - halfW + drift, y, halfW * 2, 2 + progress * 2.4);
+        : `rgba(249, 115, 22, ${(alpha * 0.72).toFixed(3)})`;
+      ctx.fillRect(sunX - halfW + drift, y, halfW * 2, 2 + progress * 2.4);
     }
 
-    // Subtle horizontal wave streaks below the deck
-    ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
-    for (let i = 0; i < 10; i++) {
-      const y = CONFIG.WATER_Y + 12 + i * 13;
-      const speed = 35 + (i % 3) * 18;
-      const x = ((i * 190 - state.elapsed * speed) % (CONFIG.WIDTH + 220) + (CONFIG.WIDTH + 220)) % (CONFIG.WIDTH + 220) - 110;
-      ctx.fillRect(x, y, 75 + (i % 4) * 28, 2);
+    // Parallax water streaks so camera panning feels anchored over the river
+    ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+    const wrapW = CONFIG.WIDTH + 240;
+    for (let i = 0; i < 16; i++) {
+      const y = waterTop + 148 + (i % 8) * 18;
+      const rawX = i * 165 - state.cameraX * 0.65 - state.elapsed * (16 + (i % 3) * 8);
+      const x = (((rawX % wrapW) + wrapW) % wrapW) - 120;
+      ctx.fillRect(x, y, 56 + (i % 4) * 26, 2);
     }
     ctx.restore();
   }
 
-  function getMainCableY(x) {
-    const [leftX, rightX] = SCENE_DATA.towerXs;
-    const towerTopY = 236;
-    const midDipY = CONFIG.DECK_Y - 14;
-
-    if (x >= leftX && x <= rightX) {
-      const t = (x - leftX) / (rightX - leftX);
-      return (1 - t) * (1 - t) * towerTopY + 2 * (1 - t) * t * midDipY + t * t * towerTopY;
-    }
-    if (x < leftX) {
-      const t = x / leftX;
-      return (1 - t) * (CONFIG.DECK_Y - 8) + t * towerTopY - Math.sin(t * Math.PI) * 18;
-    }
-    const t = (x - rightX) / (CONFIG.WIDTH - rightX);
-    return (1 - t) * towerTopY + t * (CONFIG.DECK_Y - 8) - Math.sin(t * Math.PI) * 18;
+  // =========================================================================
+  // Track Rendering (World Space translated by -cameraX)
+  // =========================================================================
+  function isVisible(x, width, margin = 120) {
+    return x + width + margin >= state.cameraX && x - margin <= state.cameraX + CONFIG.WIDTH;
   }
 
-  function drawBridgeBackground(ctx) {
-    // Bridge support piers into water
-    for (const tx of SCENE_DATA.towerXs) {
-      // Pier base in water
-      ctx.fillStyle = "#0b1424";
-      ctx.fillRect(tx - 34, CONFIG.WATER_Y - 16, 68, CONFIG.HEIGHT - (CONFIG.WATER_Y - 16));
-      ctx.fillStyle = "rgba(56, 189, 248, 0.2)";
-      ctx.fillRect(tx - 36, CONFIG.WATER_Y + 4, 72, 3);
+  function drawSuspensionTower(ctx, tx, deckY) {
+    const towerTopY = deckY - 248;
 
-      // Steel A-frame tower
-      ctx.fillStyle = "#16243d";
-      ctx.fillRect(tx - 17, 224, 34, CONFIG.WATER_Y - 224);
-      ctx.fillStyle = "#223456";
-      ctx.fillRect(tx - 17, 224, 11, CONFIG.WATER_Y - 224);
+    // Submerged foundation pier
+    ctx.fillStyle = "#0b1424";
+    ctx.fillRect(tx - 32, deckY + CONFIG.ROAD_HEIGHT, 64, CONFIG.HEIGHT - (deckY + CONFIG.ROAD_HEIGHT));
 
-      // Cross beams
-      ctx.fillStyle = "#1d2f4d";
-      ctx.fillRect(tx - 28, 260, 56, 12);
-      ctx.fillRect(tx - 26, 336, 52, 12);
-      ctx.fillRect(tx - 24, 412, 48, 12);
+    // A-frame twin vertical steel tower legs
+    ctx.fillStyle = "#16243d";
+    ctx.fillRect(tx - 16, towerTopY, 32, deckY - towerTopY);
+    ctx.fillStyle = "#223456";
+    ctx.fillRect(tx - 16, towerTopY, 10, deckY - towerTopY);
 
-      // Warm rim highlight on inner side facing sunset
-      const innerEdge = tx < CONFIG.WIDTH / 2 ? tx + 14 : tx - 17;
-      ctx.fillStyle = "rgba(251, 146, 60, 0.35)";
-      ctx.fillRect(innerEdge, 224, 3, CONFIG.DECK_Y - 224);
+    // Cross braces
+    ctx.fillStyle = "#1d2f4d";
+    ctx.fillRect(tx - 26, towerTopY + 36, 52, 11);
+    ctx.fillRect(tx - 24, towerTopY + 106, 48, 11);
+    ctx.fillRect(tx - 22, towerTopY + 176, 44, 10);
 
-      // Pulsing aviation warning beacon on tower peak
-      const beaconPulse = 0.45 + 0.55 * Math.sin(state.elapsed * 4.2 + (tx > 600 ? 1.4 : 0));
-      ctx.fillStyle = "#334155";
-      ctx.fillRect(tx - 2, 206, 4, 18);
-
-      const beaconGlow = ctx.createRadialGradient(tx, 205, 1, tx, 205, 22);
-      beaconGlow.addColorStop(0, `rgba(248, 113, 113, ${beaconPulse.toFixed(3)})`);
-      beaconGlow.addColorStop(1, "rgba(248, 113, 113, 0)");
-      ctx.fillStyle = beaconGlow;
-      ctx.beginPath();
-      ctx.arc(tx, 205, 22, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = `rgba(254, 202, 202, ${Math.min(1, beaconPulse + 0.2).toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(tx, 205, 3.2, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Vertical suspender cables
+    // Decorative back-stay cables anchored cleanly to the platform ends
     ctx.save();
-    ctx.strokeStyle = "rgba(226, 232, 240, 0.26)";
-    ctx.lineWidth = 1.4;
-    for (let x = 32; x < CONFIG.WIDTH; x += 36) {
-      if (SCENE_DATA.towerXs.some((tx) => Math.abs(x - tx) < 20)) continue;
-      const topY = getMainCableY(x);
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.28)";
+    ctx.lineWidth = 2;
+    for (let i = 1; i <= 5; i++) {
+      const span = i * 48;
       ctx.beginPath();
-      ctx.moveTo(x, topY);
-      ctx.lineTo(x, CONFIG.DECK_Y);
+      ctx.moveTo(tx, towerTopY + 18 + i * 16);
+      ctx.lineTo(tx - span, deckY - 4);
+      ctx.moveTo(tx, towerTopY + 18 + i * 16);
+      ctx.lineTo(tx + span, deckY - 4);
       ctx.stroke();
     }
+    ctx.restore();
 
-    // Main catenary suspension cable
-    ctx.strokeStyle = "#cbd5e1";
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(0, getMainCableY(0));
-    for (let x = 8; x <= CONFIG.WIDTH; x += 8) {
-      ctx.lineTo(x, getMainCableY(x));
-    }
-    ctx.stroke();
+    // Red aviation warning beacon at peak
+    const pulse = 0.45 + 0.55 * Math.sin(state.elapsed * 4.2 + tx * 0.01);
+    ctx.fillStyle = "#334155";
+    ctx.fillRect(tx - 2, towerTopY - 18, 4, 18);
 
-    // Subtle amber sunset reflection on top of cable
-    ctx.strokeStyle = "rgba(251, 191, 36, 0.45)";
-    ctx.lineWidth = 1.5;
+    const glow = ctx.createRadialGradient(tx, towerTopY - 19, 1, tx, towerTopY - 19, 24);
+    glow.addColorStop(0, `rgba(248, 113, 113, ${pulse.toFixed(3)})`);
+    glow.addColorStop(1, "rgba(248, 113, 113, 0)");
+    ctx.fillStyle = glow;
     ctx.beginPath();
-    ctx.moveTo(0, getMainCableY(0) - 1.5);
-    for (let x = 8; x <= CONFIG.WIDTH; x += 8) {
-      ctx.lineTo(x, getMainCableY(x) - 1.5);
+    ctx.arc(tx, towerTopY - 19, 24, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#fecaca";
+    ctx.beginPath();
+    ctx.arc(tx, towerTopY - 19, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawHazardStripes(ctx, x, y, w, h) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+
+    ctx.fillStyle = "#f59e0b";
+    ctx.fillRect(x, y, w, h);
+
+    ctx.fillStyle = "#0f172a";
+    const stripe = 10;
+    for (let sx = x - h; sx < x + w + h; sx += stripe * 2) {
+      ctx.beginPath();
+      ctx.moveTo(sx, y + h);
+      ctx.lineTo(sx + stripe, y + h);
+      ctx.lineTo(sx + stripe + h, y);
+      ctx.lineTo(sx + h, y);
+      ctx.closePath();
+      ctx.fill();
     }
-    ctx.stroke();
     ctx.restore();
   }
 
-  function drawBridgeDeckAndRoad(ctx) {
-    const deckTop = CONFIG.DECK_Y;
-    const roadBottom = deckTop + CONFIG.ROAD_HEIGHT;
-    const girderBottom = roadBottom + 36;
-    const scroll = state.scrollDistance;
+  function drawWarningBeacon(ctx, x, y, phaseOffset) {
+    const pulse = 0.3 + 0.7 * Math.pow(Math.max(0, Math.sin(state.elapsed * 5.2 + phaseOffset)), 1.5);
 
-    // Concrete deck backdrop / guardrail shadow
+    // Post
     ctx.fillStyle = "#334155";
-    ctx.fillRect(0, deckTop - 10, CONFIG.WIDTH, 10);
+    ctx.fillRect(x - 3, y - 24, 6, 24);
 
-    // Repeating glowing bridge deck street lamps
-    const lampPeriod = 160;
-    const lampOffset = scroll % lampPeriod;
-    for (let x = -lampPeriod; x < CONFIG.WIDTH + lampPeriod; x += lampPeriod) {
-      const lx = x - lampOffset;
+    // Glow
+    const glow = ctx.createRadialGradient(x, y - 26, 2, x, y - 26, 26);
+    glow.addColorStop(0, `rgba(251, 191, 36, ${(pulse * 0.9).toFixed(3)})`);
+    glow.addColorStop(0.5, `rgba(245, 158, 11, ${(pulse * 0.25).toFixed(3)})`);
+    glow.addColorStop(1, "rgba(245, 158, 11, 0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, y - 26, 26, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Lamp dome
+    ctx.fillStyle = pulse > 0.55 ? "#fef08a" : "#b45309";
+    ctx.beginPath();
+    ctx.arc(x, y - 26, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawCheckeredStrip(ctx, x, y, width, height, cellSize) {
+    const cols = Math.ceil(width / cellSize);
+    const rows = Math.ceil(height / cellSize);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        ctx.fillStyle = (r + c) % 2 === 0 ? "#f8fafc" : "#0f172a";
+        ctx.fillRect(
+          x + c * cellSize,
+          y + r * cellSize,
+          Math.min(cellSize, x + width - (x + c * cellSize)),
+          Math.min(cellSize, y + height - (y + r * cellSize))
+        );
+      }
+    }
+  }
+
+  function drawStartGantry(ctx, x, deckY) {
+    const topY = deckY - 118;
+
+    // Back steel pillar
+    ctx.fillStyle = "#1e293b";
+    ctx.fillRect(x - 14, topY, 12, 118);
+
+    // Overhead arch truss
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(x - 24, topY - 8, 92, 30);
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x - 24, topY - 8, 92, 30);
+
+    // Checkered accent strip
+    drawCheckeredStrip(ctx, x - 22, topY + 22, 88, 6, 8);
+
+    // Sign label
+    ctx.fillStyle = "#38bdf8";
+    ctx.font = '800 13px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("START", x + 22, topY + 7);
+
+    // Starting lights pod (amber/green ready signal)
+    const lights = [
+      { lx: x - 10, color: "#ef4444", active: false },
+      { lx: x + 6, color: "#f59e0b", active: Math.sin(state.elapsed * 3) > 0.2 },
+      { lx: x + 22, color: "#22c55e", active: true },
+    ];
+    for (const light of lights) {
+      ctx.fillStyle = light.active ? light.color : "#334155";
+      ctx.beginPath();
+      ctx.arc(light.lx + 16, topY - 16, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      if (light.active) {
+        ctx.fillStyle = light.color === "#22c55e"
+          ? "rgba(34, 197, 94, 0.35)"
+          : "rgba(245, 158, 11, 0.35)";
+        ctx.beginPath();
+        ctx.arc(light.lx + 16, topY - 16, 10, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Green starting flag on left lip of gantry
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillRect(x - 22, topY - 38, 3, 30);
+    const wave = Math.sin(state.elapsed * 6) * 3;
+    ctx.fillStyle = "#22c55e";
+    ctx.beginPath();
+    ctx.moveTo(x - 19, topY - 37);
+    ctx.lineTo(x + 2, topY - 32 + wave);
+    ctx.lineTo(x - 19, topY - 24);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawFinishGantry(ctx, x, deckY) {
+    const topY = deckY - 134;
+
+    // Support pillars
+    ctx.fillStyle = "#1e293b";
+    ctx.fillRect(x - 16, topY, 14, 134);
+    ctx.fillRect(x + 76, topY, 14, 134);
+
+    // Grand checkered banner beam
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(x - 28, topY - 10, 130, 40);
+    drawCheckeredStrip(ctx, x - 26, topY + 26, 126, 10, 9);
+
+    // Glowing gold border
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(x - 28, topY - 10, 130, 46);
+
+    // FINISH text
+    ctx.fillStyle = "#fef08a";
+    ctx.shadowColor = "rgba(245, 158, 11, 0.7)";
+    ctx.shadowBlur = 12;
+    ctx.font = '900 18px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("FINISH", x + 37, topY + 9);
+    ctx.shadowBlur = 0;
+
+    // Twin checkered victory flags waving on top
+    const flagPositions = [x - 22, x + 94];
+    for (let i = 0; i < flagPositions.length; i++) {
+      const fx = flagPositions[i];
+      const wave = Math.sin(state.elapsed * 6.5 + i) * 3;
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillRect(fx, topY - 46, 3, 36);
+      ctx.fillStyle = i === 0 ? "#f59e0b" : "#ef4444";
+      ctx.beginPath();
+      ctx.moveTo(fx + 3, topY - 45);
+      ctx.lineTo(fx + 28, topY - 38 + wave);
+      ctx.lineTo(fx + 3, topY - 30);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Victory spotlight cones illuminating the checkered line
+    const cone = ctx.createLinearGradient(x + 37, topY + 36, x + 37, deckY + 28);
+    cone.addColorStop(0, "rgba(254, 240, 138, 0.28)");
+    cone.addColorStop(1, "rgba(254, 240, 138, 0)");
+    ctx.fillStyle = cone;
+    ctx.beginPath();
+    ctx.moveTo(x - 10, topY + 36);
+    ctx.lineTo(x + 84, topY + 36);
+    ctx.lineTo(x + 128, deckY + 34);
+    ctx.lineTo(x - 54, deckY + 34);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawPlatform(ctx, plat, index) {
+    if (!isVisible(plat.x, plat.width, 160)) return;
+
+    const { x, width, y, type } = plat;
+    const roadBottom = y + CONFIG.ROAD_HEIGHT;
+    const girderBottom = roadBottom + CONFIG.GIRDER_HEIGHT;
+
+    // Optional architectural cable-stayed tower behind mid platforms
+    if (plat.hasTower) {
+      drawSuspensionTower(ctx, x + width * 0.5, y);
+    }
+
+    // Reinforced concrete piers descending into the river
+    const pierXs = [x + 52];
+    if (width > 540) {
+      pierXs.push(x + width * 0.5);
+    }
+    pierXs.push(x + width - 52);
+
+    for (const px of pierXs) {
+      ctx.fillStyle = "#0e172a";
+      ctx.fillRect(px - 18, girderBottom - 2, 36, CONFIG.HEIGHT - (girderBottom - 2));
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(px - 18, girderBottom - 2, 10, CONFIG.HEIGHT - (girderBottom - 2));
+
+      // Pier cap directly under girder
+      ctx.fillStyle = "#334155";
+      ctx.fillRect(px - 26, girderBottom - 2, 52, 9);
+
+      // Subtle water foam collar where pier meets water line
+      ctx.fillStyle = "rgba(186, 230, 253, 0.24)";
+      const ripple = Math.sin(state.elapsed * 2.4 + px * 0.02) * 3;
+      ctx.fillRect(px - 24 + ripple * 0.5, CONFIG.WATER_Y + 28, 48, 3);
+    }
+
+    // Street lamps placed cleanly inside each platform
+    const spacing = plat.lampSpacing || 180;
+    for (let lx = x + 95; lx < x + width - 75; lx += spacing) {
       ctx.fillStyle = "#475569";
-      ctx.fillRect(lx - 2, deckTop - 42, 4, 34);
-      ctx.fillRect(lx - 2, deckTop - 42, 12, 3);
+      ctx.fillRect(lx - 2, y - 42, 4, 34);
+      ctx.fillRect(lx - 2, y - 42, 11, 3);
 
-      const lampGlow = ctx.createRadialGradient(lx + 9, deckTop - 39, 1, lx + 9, deckTop - 39, 34);
+      const lampGlow = ctx.createRadialGradient(lx + 8, y - 39, 1, lx + 8, y - 39, 32);
       lampGlow.addColorStop(0, "rgba(254, 240, 138, 0.85)");
-      lampGlow.addColorStop(0.4, "rgba(251, 191, 36, 0.2)");
+      lampGlow.addColorStop(0.45, "rgba(251, 191, 36, 0.18)");
       lampGlow.addColorStop(1, "rgba(251, 191, 36, 0)");
       ctx.fillStyle = lampGlow;
       ctx.beginPath();
-      ctx.arc(lx + 9, deckTop - 39, 34, 0, Math.PI * 2);
+      ctx.arc(lx + 8, y - 39, 32, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Top racing guardrail
+    // Top steel guardrail
     ctx.fillStyle = "#64748b";
-    ctx.fillRect(0, deckTop - 10, CONFIG.WIDTH, 3);
-    const postPeriod = 40;
-    const postOffset = scroll % postPeriod;
+    ctx.fillRect(x, y - 10, width, 3);
     ctx.fillStyle = "#475569";
-    for (let x = -postPeriod; x < CONFIG.WIDTH + postPeriod; x += postPeriod) {
-      ctx.fillRect(x - postOffset, deckTop - 10, 4, 10);
+    for (let rx = x + 10; rx < x + width - 6; rx += 38) {
+      ctx.fillRect(rx, y - 10, 4, 10);
     }
 
-    // Asphalt road surface
-    const asphalt = ctx.createLinearGradient(0, deckTop, 0, roadBottom);
-    asphalt.addColorStop(0, "#242c3b");
+    // Asphalt road deck
+    const asphalt = ctx.createLinearGradient(0, y, 0, roadBottom);
+    asphalt.addColorStop(0, "#273041");
     asphalt.addColorStop(0.5, "#1d2432");
     asphalt.addColorStop(1, "#141923");
     ctx.fillStyle = asphalt;
-    ctx.fillRect(0, deckTop, CONFIG.WIDTH, CONFIG.ROAD_HEIGHT);
+    ctx.fillRect(x, y, width, CONFIG.ROAD_HEIGHT);
 
-    // Top white shoulder edge line
-    ctx.fillStyle = "rgba(241, 245, 249, 0.72)";
-    ctx.fillRect(0, deckTop + 3, CONFIG.WIDTH, 2);
+    // Top white shoulder edge stripe
+    ctx.fillStyle = "rgba(241, 245, 249, 0.75)";
+    ctx.fillRect(x, y + 3, width, 2);
 
-    // Scrolling dashed amber racing centerline
-    const dashPeriod = 72;
-    const dashOffset = scroll % dashPeriod;
+    // Center dashed racing lane stripe
     ctx.fillStyle = "#f59e0b";
-    for (let x = -dashPeriod; x < CONFIG.WIDTH + dashPeriod; x += dashPeriod) {
-      ctx.fillRect(x - dashOffset, deckTop + CONFIG.ROAD_HEIGHT / 2 - 2, 36, 4);
+    for (let dx = x + 28; dx < x + width - 36; dx += 68) {
+      ctx.fillRect(dx, y + CONFIG.ROAD_HEIGHT / 2 - 2, Math.min(34, x + width - 26 - dx), 4);
     }
 
-    // Racing red/white rumble curb along lower road edge
-    const curbW = 28;
-    const curbOffset = scroll % (curbW * 2);
-    for (let x = -curbW * 2; x < CONFIG.WIDTH + curbW * 2; x += curbW) {
-      const idx = Math.floor((x + curbOffset) / curbW);
-      ctx.fillStyle = idx % 2 === 0 ? "#ef4444" : "#e2e8f0";
-      ctx.fillRect(x - curbOffset, roadBottom - 5, curbW + 0.5, 5);
+    // Racing red/white rumble curb along lower deck edge
+    const curbW = 26;
+    for (let cx = x; cx < x + width; cx += curbW) {
+      const segW = Math.min(curbW, x + width - cx);
+      const isRed = Math.floor((cx - x) / curbW) % 2 === 0;
+      ctx.fillStyle = isRed ? "#ef4444" : "#e2e8f0";
+      ctx.fillRect(cx, roadBottom - 5, segW, 5);
     }
 
-    // Steel truss girder below deck
+    // Directional chevron arrows painted near the right edge leading into gaps
+    if (index < PLATFORMS.length - 1) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(253, 224, 71, 0.55)";
+      ctx.lineWidth = 3;
+      const arrowBase = x + width - 115;
+      for (let i = 0; i < 3; i++) {
+        const ax = arrowBase + i * 22;
+        ctx.beginPath();
+        ctx.moveTo(ax, y + 12);
+        ctx.lineTo(ax + 11, y + 23);
+        ctx.lineTo(ax, y + 34);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Starting line & grid boxes on start platform
+    if (type === "start" && plat.startLineX != null) {
+      drawCheckeredStrip(ctx, plat.startLineX, y + 2, 18, CONFIG.ROAD_HEIGHT - 7, 6);
+      // Grid box bracket behind start line
+      ctx.strokeStyle = "rgba(248, 250, 252, 0.55)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(plat.startLineX + 42, y + 10, 128, CONFIG.ROAD_HEIGHT - 22);
+      drawStartGantry(ctx, plat.startLineX, y);
+
+      // Subtle painted START label on road apron
+      ctx.fillStyle = "rgba(56, 189, 248, 0.65)";
+      ctx.font = '800 10px "Cascadia Mono", Consolas, monospace';
+      ctx.textAlign = "left";
+      ctx.fillText("START GRID", plat.startLineX - 88, y - 16);
+    }
+
+    // Finish line & checkered runoff zone on finish platform
+    if (type === "finish" && plat.finishLineX != null) {
+      drawCheckeredStrip(ctx, plat.finishLineX, y + 2, 30, CONFIG.ROAD_HEIGHT - 7, 7);
+      // Checkered victory strip after the line
+      drawCheckeredStrip(ctx, plat.finishLineX + 120, y + 14, 150, 16, 8);
+      drawFinishGantry(ctx, plat.finishLineX, y);
+
+      // Safety end wall barrier at right end of finish platform
+      const wallX = x + width - 22;
+      drawHazardStripes(ctx, wallX, y - 24, 22, CONFIG.ROAD_HEIGHT + 24);
+      ctx.fillStyle = "#334155";
+      ctx.fillRect(wallX - 4, y - 28, 26, 6);
+    }
+
+    // Steel truss girder underside
     ctx.fillStyle = "#0f172a";
-    ctx.fillRect(0, roadBottom, CONFIG.WIDTH, girderBottom - roadBottom);
-    ctx.strokeStyle = "#263653";
-    ctx.lineWidth = 3;
-    const trussPeriod = 56;
-    const trussOffset = scroll % trussPeriod;
+    ctx.fillRect(x, roadBottom, width, CONFIG.GIRDER_HEIGHT);
+    ctx.strokeStyle = "#2b3e60";
+    ctx.lineWidth = 2.6;
     ctx.beginPath();
-    for (let x = -trussPeriod; x < CONFIG.WIDTH + trussPeriod; x += trussPeriod) {
-      const tx = x - trussOffset;
-      ctx.moveTo(tx, girderBottom);
-      ctx.lineTo(tx + trussPeriod / 2, roadBottom + 2);
-      ctx.lineTo(tx + trussPeriod, girderBottom);
+    const trussW = 48;
+    for (let tx = x; tx < x + width; tx += trussW) {
+      const nextX = Math.min(tx + trussW, x + width);
+      const midX = (tx + nextX) / 2;
+      ctx.moveTo(tx, girderBottom - 2);
+      ctx.lineTo(midX, roadBottom + 2);
+      ctx.lineTo(nextX, girderBottom - 2);
     }
     ctx.stroke();
 
     // Girder top/bottom steel flanges
     ctx.fillStyle = "#334155";
-    ctx.fillRect(0, roadBottom, CONFIG.WIDTH, 4);
+    ctx.fillRect(x, roadBottom, width, 4);
     ctx.fillStyle = "#1e293b";
-    ctx.fillRect(0, girderBottom - 5, CONFIG.WIDTH, 5);
+    ctx.fillRect(x, girderBottom - 4, width, 4);
+
+    // Concrete hazard-striped abutment lips flanking every visible gap
+    if (index > 0) {
+      // Left edge (landing side)
+      drawHazardStripes(ctx, x, y, 14, CONFIG.ROAD_HEIGHT + CONFIG.GIRDER_HEIGHT);
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(x, y, 3, CONFIG.ROAD_HEIGHT);
+      drawWarningBeacon(ctx, x + 8, y - 2, index * 1.3);
+    }
+    if (index < PLATFORMS.length - 1) {
+      // Right edge (takeoff side)
+      const edgeX = x + width - 14;
+      drawHazardStripes(ctx, edgeX, y, 14, CONFIG.ROAD_HEIGHT + CONFIG.GIRDER_HEIGHT);
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(x + width - 3, y, 3, CONFIG.ROAD_HEIGHT);
+      drawWarningBeacon(ctx, x + width - 8, y - 2, index * 1.3 + 0.6);
+    }
+
+    // Compact deck nameplate plaque along the steel fascia
+    ctx.fillStyle = "rgba(15, 23, 42, 0.86)";
+    const labelW = Math.max(96, plat.label.length * 7.6 + 18);
+    const labelX = x + 32;
+    ctx.fillRect(labelX, roadBottom + 6, labelW, 18);
+    ctx.strokeStyle = type === "start" ? "#38bdf8" : type === "finish" ? "#f59e0b" : "#475569";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(labelX, roadBottom + 6, labelW, 18);
+    ctx.fillStyle = type === "start" ? "#bae6fd" : type === "finish" ? "#fde047" : "#cbd5e1";
+    ctx.font = '700 9.5px "Cascadia Mono", Consolas, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(plat.label, labelX + labelW / 2, roadBottom + 15.5);
   }
 
   /**
-   * Renders the hero GT race car positioned on the bridge deck for racing-theme framing.
+   * Renders visual signifiers inside each open gap so the bridge-crossing challenge
+   * is unmistakable without cluttering the water below.
    */
-  function drawShowcaseCar(ctx) {
-    const roadY = CONFIG.DECK_Y + 32;
-    const bounce = Math.sin(state.elapsed * (state.currentSpeed * 0.14)) * 1.1;
-    const carX = 430 + Math.sin(state.elapsed * 0.85) * 6;
-    const carY = roadY + bounce;
+  function drawGapSignifiers(ctx, gap) {
+    if (!isVisible(gap.x, gap.width, 60)) return;
+
+    const midX = gap.x + gap.width / 2;
+    const midY = (gap.leftY + gap.rightY) / 2;
+
+    ctx.save();
+
+    // Subtle blueprint dashed connector line showing where a bridge span goes
+    ctx.setLineDash([8, 8]);
+    ctx.lineDashOffset = -state.elapsed * 22;
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(gap.x + 2, gap.leftY + 12);
+    ctx.lineTo(gap.x + gap.width - 2, gap.rightY + 12);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.25)";
+    ctx.beginPath();
+    ctx.moveTo(gap.x + 2, gap.leftY + CONFIG.ROAD_HEIGHT - 2);
+    ctx.lineTo(gap.x + gap.width - 2, gap.rightY + CONFIG.ROAD_HEIGHT - 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Dimension bracket above the gap
+    const bracketY = Math.min(gap.leftY, gap.rightY) - 34;
+    ctx.strokeStyle = "rgba(253, 224, 71, 0.65)";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(gap.x + 4, bracketY + 6);
+    ctx.lineTo(gap.x + 4, bracketY - 4);
+    ctx.moveTo(gap.x + gap.width - 4, bracketY + 6);
+    ctx.lineTo(gap.x + gap.width - 4, bracketY - 4);
+    ctx.moveTo(gap.x + 4, bracketY);
+    ctx.lineTo(gap.x + gap.width - 4, bracketY);
+    ctx.stroke();
+
+    // Compact gap badge
+    const badgeW = 92;
+    const badgeH = 22;
+    ctx.fillStyle = "rgba(9, 17, 34, 0.85)";
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.85)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(midX - badgeW / 2, bracketY - badgeH / 2, badgeW, badgeH, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#fde047";
+    ctx.font = '800 10.5px "Cascadia Mono", Consolas, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`GAP ${gap.index} • ${gap.spanMeters}m`, midX, bracketY + 0.5);
+
+    // Subtle animated hazard chevron below gap hinting drop into water
+    const bob = Math.sin(state.elapsed * 3.5 + gap.index) * 3;
+    ctx.strokeStyle = "rgba(248, 113, 113, 0.55)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(midX - 9, midY + 56 + bob);
+    ctx.lineTo(midX, midY + 65 + bob);
+    ctx.lineTo(midX + 9, midY + 56 + bob);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Hero GT Race Car (parked cleanly at the starting grid in Phase 3)
+  // =========================================================================
+  function drawRaceCar(ctx) {
+    if (!isVisible(state.car.x - 100, 220)) return;
+
+    const bounce = Math.sin(state.elapsed * 12) * 0.45;
+    const carX = state.car.x;
+    const carY = state.car.y + bounce;
 
     ctx.save();
     ctx.translate(carX, carY);
 
-    // Headlight beam sweeping across the asphalt
-    const beam = ctx.createLinearGradient(78, -12, 340, 12);
+    // Headlight cone illuminating the starting deck toward Gap 1
+    const beam = ctx.createLinearGradient(76, -12, 310, 8);
     beam.addColorStop(0, "rgba(254, 249, 195, 0.42)");
-    beam.addColorStop(0.5, "rgba(254, 240, 138, 0.12)");
+    beam.addColorStop(0.55, "rgba(254, 240, 138, 0.14)");
     beam.addColorStop(1, "rgba(254, 240, 138, 0)");
     ctx.fillStyle = beam;
     ctx.beginPath();
-    ctx.moveTo(78, -16);
-    ctx.lineTo(355, -36);
-    ctx.lineTo(355, 22);
-    ctx.lineTo(78, -2);
+    ctx.moveTo(76, -15);
+    ctx.lineTo(315, -34);
+    ctx.lineTo(315, 22);
+    ctx.lineTo(76, -2);
     ctx.closePath();
     ctx.fill();
 
-    // Exhaust glow / boost shimmer in preview mode
-    const exhaustLen = state.screen === "cruise-preview"
-      ? 26 + Math.sin(state.elapsed * 42) * 10
-      : 10 + Math.sin(state.elapsed * 22) * 3;
-    const exhaust = ctx.createLinearGradient(-84, -8, -84 - exhaustLen, -8);
-    exhaust.addColorStop(0, "rgba(56, 189, 248, 0.9)");
-    exhaust.addColorStop(0.45, "rgba(249, 115, 22, 0.7)");
+    // Idle exhaust puff glow
+    const exhaustLen = 8 + Math.sin(state.elapsed * 18) * 3;
+    const exhaust = ctx.createLinearGradient(-82, -8, -82 - exhaustLen, -8);
+    exhaust.addColorStop(0, "rgba(56, 189, 248, 0.7)");
     exhaust.addColorStop(1, "rgba(249, 115, 22, 0)");
     ctx.fillStyle = exhaust;
     ctx.beginPath();
-    ctx.moveTo(-84, -12);
-    ctx.lineTo(-84 - exhaustLen, -8);
-    ctx.lineTo(-84, -3);
+    ctx.moveTo(-82, -11);
+    ctx.lineTo(-82 - exhaustLen, -8);
+    ctx.lineTo(-82, -4);
     ctx.closePath();
     ctx.fill();
 
-    // Ground contact shadow
+    // Contact shadow
     ctx.fillStyle = "rgba(0, 0, 0, 0.52)";
     ctx.beginPath();
-    ctx.ellipse(0, 4, 92, 9, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 4, 88, 8.5, 0, 0, Math.PI * 2);
     ctx.fill();
 
     // Rear GT wing
     ctx.fillStyle = "#0f172a";
-    ctx.fillRect(-84, -39, 12, 18);
+    ctx.fillRect(-81, -38, 11, 17);
     ctx.fillStyle = "#ef4444";
     ctx.beginPath();
-    ctx.moveTo(-94, -44);
-    ctx.lineTo(-68, -42);
-    ctx.lineTo(-66, -37);
-    ctx.lineTo(-92, -39);
+    ctx.moveTo(-91, -43);
+    ctx.lineTo(-66, -41);
+    ctx.lineTo(-64, -36);
+    ctx.lineTo(-89, -38);
     ctx.closePath();
     ctx.fill();
 
-    // Main aerodynamic body shell
-    const bodyGrad = ctx.createLinearGradient(-88, -40, 88, 0);
+    // Main body shell
+    const bodyGrad = ctx.createLinearGradient(-86, -40, 86, 0);
     bodyGrad.addColorStop(0, "#b91c1c");
     bodyGrad.addColorStop(0.45, "#ef4444");
     bodyGrad.addColorStop(0.85, "#f97316");
     bodyGrad.addColorStop(1, "#dc2626");
     ctx.fillStyle = bodyGrad;
     ctx.beginPath();
-    ctx.moveTo(-84, -6);
-    ctx.lineTo(-82, -26);
-    ctx.lineTo(-56, -30);
-    ctx.lineTo(-28, -46);
-    ctx.lineTo(14, -45);
-    ctx.lineTo(44, -27);
-    ctx.lineTo(80, -20);
-    ctx.quadraticCurveTo(92, -16, 88, -5);
-    ctx.lineTo(-84, -5);
+    ctx.moveTo(-82, -6);
+    ctx.lineTo(-80, -25);
+    ctx.lineTo(-55, -29);
+    ctx.lineTo(-27, -45);
+    ctx.lineTo(13, -44);
+    ctx.lineTo(43, -26);
+    ctx.lineTo(78, -19);
+    ctx.quadraticCurveTo(89, -15, 85, -5);
+    ctx.lineTo(-82, -5);
     ctx.closePath();
     ctx.fill();
 
-    // Crisp side racing stripe
+    // Yellow racing stripe
     ctx.fillStyle = "#fde047";
     ctx.beginPath();
-    ctx.moveTo(-80, -16);
-    ctx.lineTo(84, -13);
-    ctx.lineTo(82, -9);
-    ctx.lineTo(-80, -12);
+    ctx.moveTo(-78, -16);
+    ctx.lineTo(81, -13);
+    ctx.lineTo(79, -9);
+    ctx.lineTo(-78, -12);
     ctx.closePath();
     ctx.fill();
 
-    // Tinted cockpit canopy glass
-    const glassGrad = ctx.createLinearGradient(-30, -44, 30, -26);
+    // Cockpit glass
+    const glassGrad = ctx.createLinearGradient(-28, -42, 28, -26);
     glassGrad.addColorStop(0, "#0f172a");
     glassGrad.addColorStop(0.5, "#1e3a5f");
     glassGrad.addColorStop(1, "#0b1220");
     ctx.fillStyle = glassGrad;
     ctx.beginPath();
-    ctx.moveTo(-42, -28);
-    ctx.lineTo(-24, -42);
-    ctx.lineTo(12, -41);
-    ctx.lineTo(36, -27);
+    ctx.moveTo(-40, -27);
+    ctx.lineTo(-23, -41);
+    ctx.lineTo(12, -40);
+    ctx.lineTo(35, -26);
     ctx.closePath();
     ctx.fill();
 
-    // Specular window sheen
+    // Glass sheen
     ctx.strokeStyle = "rgba(186, 230, 253, 0.55)";
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(-18, -39);
-    ctx.lineTo(10, -38);
+    ctx.moveTo(-17, -38);
+    ctx.lineTo(10, -37);
     ctx.stroke();
 
-    // Taillight glow
+    // Taillight & headlight
     ctx.fillStyle = "#ff4d6d";
     ctx.shadowColor = "#ef4444";
-    ctx.shadowBlur = 12;
-    ctx.fillRect(-85, -24, 5, 8);
+    ctx.shadowBlur = 10;
+    ctx.fillRect(-83, -23, 5, 8);
     ctx.shadowBlur = 0;
 
-    // Headlight lens
     ctx.fillStyle = "#fef9c3";
-    ctx.fillRect(80, -18, 7, 5);
+    ctx.fillRect(77, -17, 7, 5);
 
-    // Side door number badge
+    // Racing number badge
     ctx.fillStyle = "#f8fafc";
     ctx.beginPath();
-    ctx.arc(0, -18, 9, 0, Math.PI * 2);
+    ctx.arc(0, -18, 8.8, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = "#0f172a";
-    ctx.font = '800 9px "Segoe UI", sans-serif';
+    ctx.font = '800 8.5px "Segoe UI", sans-serif';
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText("69", 0, -17.5);
 
     // Wheels
-    drawWheel(ctx, -52, -3, 15.5);
-    drawWheel(ctx, 52, -3, 15.5);
+    drawWheel(ctx, -50, -3, 15);
+    drawWheel(ctx, 50, -3, 15);
 
     ctx.restore();
   }
 
   function drawWheel(ctx, x, y, radius) {
-    const angle = state.scrollDistance / radius;
-
     ctx.save();
     ctx.translate(x, y);
 
-    // Tire
     ctx.fillStyle = "#0b0f19";
     ctx.beginPath();
     ctx.arc(0, 0, radius, 0, Math.PI * 2);
     ctx.fill();
 
-    // Tire sidewall highlight
     ctx.strokeStyle = "#334155";
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     ctx.arc(0, 0, radius - 2.5, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Alloy rim
     ctx.fillStyle = "#cbd5e1";
     ctx.beginPath();
     ctx.arc(0, 0, radius * 0.58, 0, Math.PI * 2);
     ctx.fill();
 
-    // Spinning spokes
-    ctx.rotate(angle);
     ctx.strokeStyle = "#1e293b";
-    ctx.lineWidth = 2.2;
+    ctx.lineWidth = 2.1;
     for (let i = 0; i < 5; i++) {
       ctx.rotate((Math.PI * 2) / 5);
       ctx.beginPath();
@@ -717,65 +1180,140 @@
       ctx.stroke();
     }
 
-    // Center lock nut
     ctx.fillStyle = "#ef4444";
     ctx.beginPath();
-    ctx.arc(0, 0, 2.8, 0, Math.PI * 2);
+    ctx.arc(0, 0, 2.6, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.restore();
   }
 
-  function drawAtmosphere(ctx) {
-    // Subtle racing speed streaks when previewing higher speed
-    const intensity = Math.max(0, (state.currentSpeed - 95) / 110);
-    if (intensity > 0.04) {
-      ctx.save();
-      ctx.strokeStyle = `rgba(255, 255, 255, ${(intensity * 0.22).toFixed(3)})`;
-      ctx.lineWidth = 1.5;
-      for (let i = 0; i < 7; i++) {
-        const y = CONFIG.DECK_Y - 120 + i * 26;
-        const period = 900 + i * 110;
-        const x = CONFIG.WIDTH - ((state.scrollDistance * 1.9 + i * 210) % period);
-        ctx.beginPath();
-        ctx.moveTo(x, y);
-        ctx.lineTo(x + 48 + intensity * 72, y);
-        ctx.stroke();
-      }
-      ctx.restore();
+  // =========================================================================
+  // Track Minimap (Screen Space, anchored cleanly above bottom bar)
+  // Shows every platform, visible gap, start/finish marker, and camera frame.
+  // =========================================================================
+  function getMinimapRect() {
+    const mapW = 540;
+    const mapH = 32;
+    return {
+      x: (CONFIG.WIDTH - mapW) / 2,
+      y: CONFIG.HEIGHT - 98,
+      w: mapW,
+      h: mapH,
+    };
+  }
+
+  function drawTrackMinimap(ctx) {
+    const rect = getMinimapRect();
+    const padX = 18;
+    const innerW = rect.w - padX * 2;
+    const scaleX = innerW / TRACK.totalWidth;
+
+    ctx.save();
+    // Translucent panel
+    ctx.fillStyle = "rgba(9, 17, 34, 0.78)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 10);
+    ctx.fill();
+    ctx.stroke();
+
+    // Base water line behind map
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.25)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(rect.x + padX, rect.y + 24);
+    ctx.lineTo(rect.x + rect.w - padX, rect.y + 24);
+    ctx.stroke();
+
+    // Platforms (subtle relative height reflected)
+    for (const p of TRACK.platforms) {
+      const px = rect.x + padX + p.x * scaleX;
+      const pw = Math.max(4, p.width * scaleX);
+      const elevOffset = (p.y - 492) * 0.22;
+      const py = rect.y + 15 + elevOffset;
+      ctx.fillStyle = p.type === "start" ? "#38bdf8" : p.type === "finish" ? "#f59e0b" : "#cbd5e1";
+      ctx.fillRect(px, py, pw, 5);
     }
 
-    // Soft cinema vignette to frame the racing viewport
+    // Start & Finish marker pins
+    const startMx = rect.x + padX + TRACK.startX * scaleX;
+    const finishMx = rect.x + padX + TRACK.finishX * scaleX;
+    ctx.fillStyle = "#22c55e";
+    ctx.beginPath();
+    ctx.arc(startMx, rect.y + 11, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#ef4444";
+    ctx.beginPath();
+    ctx.arc(finishMx, rect.y + 11, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Active camera viewport bracket
+    const vx = rect.x + padX + state.cameraX * scaleX;
+    const vw = CONFIG.WIDTH * scaleX;
+    ctx.strokeStyle = "#fde047";
+    ctx.fillStyle = "rgba(253, 224, 71, 0.14)";
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(vx, rect.y + 4, vw, rect.h - 8);
+    ctx.strokeRect(vx, rect.y + 4, vw, rect.h - 8);
+
+    // Compact labels
+    ctx.fillStyle = "rgba(203, 213, 225, 0.85)";
+    ctx.font = '700 8px "Cascadia Mono", Consolas, monospace';
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText("S", rect.x + 6, rect.y + rect.h / 2 + 0.5);
+    ctx.textAlign = "right";
+    ctx.fillText("F", rect.x + rect.w - 6, rect.y + rect.h / 2 + 0.5);
+
+    ctx.restore();
+  }
+
+  function drawAtmosphere(ctx) {
     const vignette = ctx.createRadialGradient(
       CONFIG.WIDTH / 2,
       CONFIG.HEIGHT / 2,
-      CONFIG.WIDTH * 0.34,
+      CONFIG.WIDTH * 0.35,
       CONFIG.WIDTH / 2,
       CONFIG.HEIGHT / 2,
       CONFIG.WIDTH * 0.68
     );
     vignette.addColorStop(0, "rgba(0, 0, 0, 0)");
-    vignette.addColorStop(1, "rgba(4, 9, 20, 0.42)");
+    vignette.addColorStop(1, "rgba(4, 9, 20, 0.4)");
     ctx.fillStyle = vignette;
     ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
   }
 
-  /**
-   * Main render pass in back-to-front painter's order.
-   */
   function render() {
     const ctx = state.ctx;
     if (!ctx) return;
 
+    // 1. Background layers (screen space with parallax)
     drawSky(ctx);
     drawClouds(ctx);
     drawMountains(ctx);
     drawSkyline(ctx);
     drawWater(ctx);
-    drawBridgeBackground(ctx);
-    drawBridgeDeckAndRoad(ctx);
-    drawShowcaseCar(ctx);
+
+    // 2. World-space track layer
+    ctx.save();
+    ctx.translate(-Math.round(state.cameraX), 0);
+
+    for (let i = 0; i < TRACK.platforms.length; i++) {
+      drawPlatform(ctx, TRACK.platforms[i], i);
+    }
+    for (const gap of TRACK.gaps) {
+      drawGapSignifiers(ctx, gap);
+    }
+    drawRaceCar(ctx);
+
+    ctx.restore();
+
+    // 3. Atmosphere & Track overview minimap
     drawAtmosphere(ctx);
+    drawTrackMinimap(ctx);
   }
 
   function gameLoop(timestamp) {
@@ -796,8 +1334,15 @@
   }
 
   // =========================================================================
-  // UI & Lifecycle Bindings
+  // UI, Mouse Minimap Jump, and Keyboard Controls
   // =========================================================================
+  function getCanvasLogicalPoint(event) {
+    const rect = state.canvas.getBoundingClientRect();
+    return {
+      x: ((event.clientX - rect.left) / rect.width) * CONFIG.WIDTH,
+      y: ((event.clientY - rect.top) / rect.height) * CONFIG.HEIGHT,
+    };
+  }
 
   function bindUI() {
     state.ui.titleOverlay = document.getElementById("title-overlay");
@@ -811,9 +1356,7 @@
     state.ui.screenStatus = document.getElementById("screen-status");
 
     if (state.ui.btnReady) {
-      state.ui.btnReady.addEventListener("click", () => {
-        setScreen("cruise-preview");
-      });
+      state.ui.btnReady.addEventListener("click", () => setScreen("track-preview"));
     }
 
     if (state.ui.btnSound) {
@@ -833,19 +1376,67 @@
       });
     }
 
-    // Allow pressing Escape or R to return to the title overlay during preview
+    // Allow clicking anywhere on the track minimap to jump the camera to that section
+    if (state.canvas) {
+      state.canvas.addEventListener("pointerdown", (event) => {
+        const pt = getCanvasLogicalPoint(event);
+        const map = getMinimapRect();
+        if (
+          pt.x >= map.x &&
+          pt.x <= map.x + map.w &&
+          pt.y >= map.y &&
+          pt.y <= map.y + map.h
+        ) {
+          if (state.screen === "title") {
+            setScreen("track-preview");
+          }
+          state.autoTour = false;
+          const padX = 18;
+          const ratio = clamp((pt.x - (map.x + padX)) / (map.w - padX * 2), 0, 1);
+          const centerWorldX = ratio * TRACK.totalWidth;
+          state.targetCameraX = clamp(centerWorldX - CONFIG.WIDTH / 2, 0, TRACK.maxCameraX);
+          updateStatusBadge();
+        }
+      });
+    }
+
     window.addEventListener("keydown", (event) => {
-      if ((event.key === "Escape" || event.key === "r" || event.key === "R") && state.screen === "cruise-preview") {
+      const key = event.key;
+
+      if (key === "ArrowLeft" || key === "a" || key === "A") {
+        state.keys.left = true;
+        if (state.screen === "title") setScreen("track-preview");
+        state.autoTour = false;
+        updateStatusBadge();
+      } else if (key === "ArrowRight" || key === "d" || key === "D") {
+        state.keys.right = true;
+        if (state.screen === "title") setScreen("track-preview");
+        state.autoTour = false;
+        updateStatusBadge();
+      } else if (key === "Home") {
+        if (state.screen === "title") setScreen("track-preview");
+        state.autoTour = false;
+        state.targetCameraX = 0;
+        updateStatusBadge();
+      } else if (key === "End") {
+        if (state.screen === "title") setScreen("track-preview");
+        state.autoTour = false;
+        state.targetCameraX = TRACK.maxCameraX;
+        updateStatusBadge();
+      } else if ((key === "Enter" || key === " ") && state.screen === "title") {
+        event.preventDefault();
+        setScreen("track-preview");
+      } else if ((key === "r" || key === "R" || key === "Escape") && state.screen === "track-preview") {
         setScreen("title");
-        state.scrollDistance = 0;
-        if (state.ui.hudDistance) {
-          state.ui.hudDistance.innerHTML = '0000<small>m</small>';
-        }
-        if (state.ui.hudScore) {
-          state.ui.hudScore.textContent = "00000";
-        }
-      } else if ((event.key === "Enter" || event.key === " ") && state.screen === "title") {
-        setScreen("cruise-preview");
+      }
+    });
+
+    window.addEventListener("keyup", (event) => {
+      const key = event.key;
+      if (key === "ArrowLeft" || key === "a" || key === "A") {
+        state.keys.left = false;
+      } else if (key === "ArrowRight" || key === "d" || key === "D") {
+        state.keys.right = false;
       }
     });
   }
