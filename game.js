@@ -565,6 +565,13 @@
     );
     const totalMeters = Math.round((TRACK.finishX - TRACK.carSpawnX) / CONFIG.PIXELS_PER_METER);
 
+    if (state.ui.hudLevel) {
+      state.ui.hudLevel.textContent = formatNumber(state.level, 2);
+    }
+    if (state.ui.hudTime) {
+      const displayTime = state.levelTimeLeft !== null ? state.levelTimeLeft : state.raceTime;
+      state.ui.hudTime.innerHTML = `${Math.max(0, displayTime).toFixed(1)}<small>s</small>`;
+    }
     if (state.ui.hudDistance) {
       state.ui.hudDistance.innerHTML = `${formatNumber(Math.min(distanceMeters, totalMeters), 4)}<small>m</small>`;
     }
@@ -3094,6 +3101,8 @@
     state.ui.btnReady = document.getElementById("btn-ready");
     state.ui.btnSound = document.getElementById("btn-sound");
     state.ui.btnFullscreen = document.getElementById("btn-fullscreen");
+    state.ui.hudLevel = document.getElementById("hud-level");
+    state.ui.hudTime = document.getElementById("hud-time");
     state.ui.hudDistance = document.getElementById("hud-distance");
     state.ui.hudSpeed = document.getElementById("hud-speed");
     state.ui.hudScore = document.getElementById("hud-score");
