@@ -34,6 +34,13 @@
     SPLASH_RESPAWN_DELAY: 1.15,
     NITRO_DRAIN_RATE: 0.42,
     NITRO_RECHARGE_RATE: 0.24,
+    // Temporary bridge system tuning
+    BRIDGE_DEPLOY_TIME: 0.34,
+    BRIDGE_ACTIVE_TIME: 5.0,
+    BRIDGE_WARNING_TIME: 1.6,
+    BRIDGE_RETRACT_TIME: 0.32,
+    BRIDGE_COOLDOWN_TIME: 1.15,
+    BRIDGE_TRIGGER_RANGE: 620, // Distance ahead of car where E/B activates a gap bridge
   });
 
   // =========================================================================
@@ -133,6 +140,19 @@
     maxCameraX: Math.max(0, LAST_PLATFORM.x + LAST_PLATFORM.width - CONFIG.WIDTH),
   });
 
+  function createInitialBridges() {
+    return GAPS.map((gap) => ({
+      index: gap.index,
+      gap,
+      status: "inactive", // "inactive" | "deploying" | "active" | "warning" | "retracting" | "cooldown"
+      progress: 0, // 0 = retracted, 1 = fully extended
+      timer: 0,
+      slopeAngle: Math.atan2(gap.rightY - gap.leftY, gap.width),
+      flashTimer: 0,
+      carCrossed: false,
+    }));
+  }
+
   window.BRIDGE_RACER_TRACK = TRACK;
 
   // =========================================================================
@@ -158,6 +178,8 @@
     noticeTimer: 0,
     particles: [],
     skidMarks: [],
+    bridges: createInitialBridges(),
+    targetBridgeIndex: null,
     particleSpawnAccum: 0,
     keys: {
       left: false,
@@ -347,6 +369,7 @@
     state.targetCameraX = 0;
     state.particles.length = 0;
     state.skidMarks.length = 0;
+    resetBridges();
 
     if (!keepMessage) {
       showNotice("RESET TO START", 1.0);
@@ -455,23 +478,219 @@
   }
 
   // =========================================================================
-  // Platform Lookup & Basic Vehicle Physics
+  // Temporary Bridge System
   // =========================================================================
-  function getPlatformUnderCar(carX, prevY) {
-    // Small wheelbase overlap so car feels solid right to the edge before dropping
-    const leftWheel = carX - 30;
-    const rightWheel = carX + 30;
+  function resetBridges() {
+    state.bridges = createInitialBridges();
+    state.targetBridgeIndex = null;
+  }
 
-    for (const p of TRACK.platforms) {
-      if (rightWheel >= p.x && leftWheel <= p.x + p.width) {
-        const surfaceY = p.y + CONFIG.CAR_ROAD_RIDE_HEIGHT;
-        // Allow landing from slightly above or staying glued on current deck
-        if (prevY <= surfaceY + 26) {
-          return { platform: p, surfaceY };
+  function isBridgeDrivable(bridge) {
+    return (
+      (bridge.status === "deploying" && bridge.progress >= 0.85) ||
+      bridge.status === "active" ||
+      bridge.status === "warning"
+    );
+  }
+
+  function getBridgeSurfaceYAt(bridge, x) {
+    const { gap } = bridge;
+    const t = clamp((x - gap.x) / gap.width, 0, 1);
+    return gap.leftY + (gap.rightY - gap.leftY) * t;
+  }
+
+  function findBestBridgeToTrigger() {
+    const carX = state.car.x;
+    let best = null;
+    let bestScore = Infinity;
+
+    for (const b of state.bridges) {
+      if (b.status === "retracting" || b.status === "cooldown") continue;
+
+      const gapCenter = b.gap.x + b.gap.width * 0.5;
+      const distAhead = gapCenter - carX;
+      // Allow triggering upcoming gaps within range, or a gap directly beside the car
+      if (distAhead < -b.gap.width * 0.9 || distAhead > CONFIG.BRIDGE_TRIGGER_RANGE) {
+        continue;
+      }
+
+      // Strongly prefer inactive bridges ahead of the car
+      const priorityBias = b.status === "inactive" ? 0 : 10000;
+      const metric = Math.abs(distAhead) + priorityBias;
+      if (metric < bestScore) {
+        bestScore = metric;
+        best = b;
+      }
+    }
+    return best;
+  }
+
+  function spawnBridgeLockSparks(x, y) {
+    for (let i = 0; i < 14; i++) {
+      spawnParticle(
+        x,
+        y + (Math.random() - 0.5) * 14,
+        -60 - Math.random() * 160,
+        -110 - Math.random() * 130,
+        2.8 + Math.random() * 2.2,
+        0.26 + Math.random() * 0.22,
+        i % 2 === 0 ? "#7dd3fc" : "#fef08a",
+        480
+      );
+    }
+  }
+
+  function activateBridge(bridge, isRefresh = false) {
+    if (!bridge) return false;
+    if (bridge.status === "cooldown" || bridge.status === "retracting") {
+      showNotice(`BRIDGE ${bridge.index} RECHARGING`, 0.85);
+      return false;
+    }
+    if (bridge.status === "inactive") {
+      bridge.status = "deploying";
+      bridge.progress = 0;
+      bridge.timer = 0;
+      bridge.flashTimer = 0.25;
+      spawnBridgeLockSparks(bridge.gap.x + 12, bridge.gap.leftY + 8);
+      showNotice(`BRIDGE ${bridge.index} DEPLOYED!`, 1.0);
+      return true;
+    }
+    if (isRefresh && (bridge.status === "active" || bridge.status === "warning")) {
+      // Allow tapping E/B again to top off a warning bridge briefly? Keep cooldown integrity:
+      showNotice(`BRIDGE ${bridge.index} ACTIVE`, 0.7);
+      return false;
+    }
+    return false;
+  }
+
+  function triggerNearestBridge() {
+    if (state.screen === "title") {
+      setScreen("playing");
+    }
+    if (state.car.splashed) return;
+
+    const target = findBestBridgeToTrigger();
+    if (target) {
+      activateBridge(target, true);
+      updateStatusBadge();
+      return;
+    }
+
+    // Fallback: check if any nearby bridge is on cooldown so player gets clear feedback
+    const nearest = state.bridges.find((b) => {
+      const gapCenter = b.gap.x + b.gap.width * 0.5;
+      const d = gapCenter - state.car.x;
+      return d >= -b.gap.width && d <= CONFIG.BRIDGE_TRIGGER_RANGE;
+    });
+    if (nearest && (nearest.status === "cooldown" || nearest.status === "retracting")) {
+      showNotice(`BRIDGE ${nearest.index} RECHARGING`, 0.85);
+    } else {
+      showNotice("DRIVE CLOSER TO A GAP", 0.9);
+    }
+  }
+
+  function triggerBridgeByNumber(bridgeNumber) {
+    if (state.screen === "title") {
+      setScreen("playing");
+    }
+    const bridge = state.bridges.find((b) => b.index === bridgeNumber);
+    if (bridge) {
+      activateBridge(bridge, true);
+      updateStatusBadge();
+    }
+  }
+
+  function updateBridges(dt) {
+    const candidate = findBestBridgeToTrigger();
+    state.targetBridgeIndex = candidate && candidate.status === "inactive" ? candidate.index : null;
+
+    for (const b of state.bridges) {
+      if (b.flashTimer > 0) {
+        b.flashTimer = Math.max(0, b.flashTimer - dt);
+      }
+
+      if (b.status === "deploying") {
+        b.progress += dt / CONFIG.BRIDGE_DEPLOY_TIME;
+        if (b.progress >= 1) {
+          b.progress = 1;
+          b.status = "active";
+          b.timer = CONFIG.BRIDGE_ACTIVE_TIME;
+          b.flashTimer = 0.25;
+          spawnBridgeLockSparks(b.gap.x + b.gap.width - 8, b.gap.rightY + 8);
+        }
+      } else if (b.status === "active") {
+        b.timer -= dt;
+        if (b.timer <= CONFIG.BRIDGE_WARNING_TIME) {
+          b.status = "warning";
+        }
+      } else if (b.status === "warning") {
+        b.timer -= dt;
+        if (b.timer <= 0) {
+          b.timer = 0;
+          b.status = "retracting";
+          showNotice(`BRIDGE ${b.index} RETRACTING!`, 0.95);
+        }
+      } else if (b.status === "retracting") {
+        b.progress -= dt / CONFIG.BRIDGE_RETRACT_TIME;
+        if (b.progress <= 0) {
+          b.progress = 0;
+          b.status = "cooldown";
+          b.timer = CONFIG.BRIDGE_COOLDOWN_TIME;
+        }
+      } else if (b.status === "cooldown") {
+        b.timer -= dt;
+        if (b.timer <= 0) {
+          b.timer = 0;
+          b.status = "inactive";
         }
       }
     }
-    return null;
+  }
+
+  // =========================================================================
+  // Platform Lookup & Basic Vehicle Physics
+  // =========================================================================
+  function getPlatformUnderCar(carX, prevY) {
+    const leftWheel = carX - 30;
+    const rightWheel = carX + 30;
+    let bestSupport = null;
+
+    // 1. Permanent racing platforms
+    for (const p of TRACK.platforms) {
+      if (rightWheel >= p.x && leftWheel <= p.x + p.width) {
+        const surfaceY = p.y + CONFIG.CAR_ROAD_RIDE_HEIGHT;
+        if (prevY <= surfaceY + 26) {
+          const candidate = { surfaceY, slopeAngle: 0, type: "platform", id: p.id };
+          if (!bestSupport || candidate.surfaceY < bestSupport.surfaceY) {
+            bestSupport = candidate;
+          }
+        }
+      }
+    }
+
+    // 2. Temporary deployed bridges (including sloped elevation transitions)
+    for (const b of state.bridges) {
+      if (!isBridgeDrivable(b)) continue;
+      const g = b.gap;
+      if (rightWheel >= g.x - 10 && leftWheel <= g.x + g.width + 10) {
+        const surfaceY = getBridgeSurfaceYAt(b, carX) + CONFIG.CAR_ROAD_RIDE_HEIGHT;
+        if (prevY <= surfaceY + 32) {
+          const candidate = {
+            surfaceY,
+            slopeAngle: b.slopeAngle,
+            type: "bridge",
+            bridge: b,
+          };
+          // Prefer bridge smoothly when car center is inside the gap or higher than overlapping deck lip
+          const carInsideGap = carX >= g.x && carX <= g.x + g.width;
+          if (!bestSupport || carInsideGap || candidate.surfaceY < bestSupport.surfaceY) {
+            bestSupport = candidate;
+          }
+        }
+      }
+    }
+
+    return bestSupport;
   }
 
   function addSkidMark(x, y, width, alpha = 0.45) {
@@ -627,12 +846,16 @@
       }
     }
 
-    // Ground collision check against track platforms
+    // Ground collision check against track platforms & active temporary bridges
     const support = getPlatformUnderCar(c.x, prevY);
-    if (support && c.y >= support.surfaceY && c.vy >= 0) {
+    const groundSlope = support ? support.slopeAngle : 0;
+    if (support && c.y >= support.surfaceY - (c.grounded ? 12 : 0) && c.vy >= 0) {
       c.y = support.surfaceY;
       c.vy = 0;
       c.grounded = true;
+      if (support.type === "bridge" && support.bridge) {
+        support.bridge.carCrossed = true;
+      }
     } else if (!support) {
       c.grounded = false;
     }
@@ -659,19 +882,19 @@
     c.wheelAngle += (c.vx * dt) / CONFIG.CAR_WHEEL_RADIUS;
     c.speedKmh = c.vx * CONFIG.KMH_SCALE;
 
-    // Dynamic chassis pitch (with subtle air pitch trim using A/D or ←/→)
-    let targetAngle = 0;
+    // Dynamic chassis pitch (tracks sloped bridges + subtle air pitch trim)
+    let targetAngle = groundSlope;
     if (!c.grounded) {
       const airTrim = (wantForward ? 0.08 : 0) - (wantLeft ? 0.08 : 0);
       targetAngle = clamp(c.vy / 850 + airTrim, -0.22, 0.36);
     } else if (c.braking) {
-      targetAngle = 0.036;
+      targetAngle += 0.036;
     } else if (c.boosting) {
-      targetAngle = -0.032;
+      targetAngle -= 0.032;
     } else if (c.throttleActive && c.vx < CONFIG.CAR_MAX_SPEED - 15) {
-      targetAngle = -0.016;
+      targetAngle -= 0.016;
     }
-    c.angle += (targetAngle - c.angle) * Math.min(1, dt * 10);
+    c.angle += (targetAngle - c.angle) * Math.min(1, dt * 12);
 
     // Track progress score based on furthest distance forward
     if (c.x > c.maxXReached) {
@@ -724,6 +947,7 @@
     }
 
     if (state.screen === "playing") {
+      updateBridges(dt);
       updateVehicle(dt);
 
       // Clear minimap peek if player actively drives
@@ -1339,31 +1563,194 @@
     ctx.fillText(plat.label, labelX + labelW / 2, roadBottom + 15.5);
   }
 
+  function drawTemporaryBridge(ctx, bridge) {
+    const { gap, status, progress, timer } = bridge;
+    if (status === "inactive" || status === "cooldown" || progress <= 0.01) return;
+    if (!isVisible(gap.x, gap.width, 80)) return;
+
+    const isWarning = status === "warning";
+    const shakeY = isWarning ? Math.sin(state.elapsed * 46 + bridge.index) * 1.8 : 0;
+    const blink = isWarning ? 0.55 + 0.45 * Math.sin(state.elapsed * 18) : 1;
+
+    const x0 = gap.x - 4;
+    const y0 = gap.leftY + shakeY;
+    const fullW = gap.width + 8;
+    const endX = x0 + fullW * progress;
+    const endY = y0 + (gap.rightY - gap.leftY) * progress;
+    const deckThick = 24;
+
+    ctx.save();
+
+    // Subtle glowing under-truss silhouette
+    const glowColor = isWarning
+      ? `rgba(249, 115, 22, ${(0.28 * blink).toFixed(3)})`
+      : "rgba(56, 189, 248, 0.24)";
+    ctx.strokeStyle = glowColor;
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0 + 12);
+    ctx.lineTo(endX, endY + 12);
+    ctx.stroke();
+
+    // Main steel-energy bridge deck polygon
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(endX, endY);
+    ctx.lineTo(endX, endY + deckThick);
+    ctx.lineTo(x0, y0 + deckThick);
+    ctx.closePath();
+
+    const deckGrad = ctx.createLinearGradient(0, Math.min(y0, endY), 0, Math.max(y0, endY) + deckThick);
+    if (isWarning) {
+      deckGrad.addColorStop(0, "#7c2d12");
+      deckGrad.addColorStop(0.45, "#431407");
+      deckGrad.addColorStop(1, "#1c1917");
+    } else {
+      deckGrad.addColorStop(0, "#1e3a5f");
+      deckGrad.addColorStop(0.5, "#0f2942");
+      deckGrad.addColorStop(1, "#0b1a2e");
+    }
+    ctx.fillStyle = deckGrad;
+    ctx.fill();
+
+    // Diagonal truss lattice inside the extending bridge
+    ctx.save();
+    ctx.clip();
+    ctx.strokeStyle = isWarning
+      ? `rgba(251, 146, 60, ${(0.65 * blink).toFixed(3)})`
+      : "rgba(56, 189, 248, 0.45)";
+    ctx.lineWidth = 2;
+    const step = 28;
+    ctx.beginPath();
+    for (let sx = x0; sx < endX + step; sx += step) {
+      const t1 = clamp((sx - x0) / fullW, 0, 1);
+      const t2 = clamp((sx + step / 2 - x0) / fullW, 0, 1);
+      const t3 = clamp((sx + step - x0) / fullW, 0, 1);
+      const sy1 = y0 + (gap.rightY - gap.leftY) * t1;
+      const sy2 = y0 + (gap.rightY - gap.leftY) * t2;
+      const sy3 = y0 + (gap.rightY - gap.leftY) * t3;
+      ctx.moveTo(sx, sy1 + deckThick);
+      ctx.lineTo(sx + step / 2, sy2 + 3);
+      ctx.lineTo(sx + step, sy3 + deckThick);
+    }
+    ctx.stroke();
+
+    // Animated directional drive chevrons along the bridge surface
+    ctx.strokeStyle = isWarning ? "#fde047" : "#7dd3fc";
+    ctx.lineWidth = 2.4;
+    const chevronPeriod = 36;
+    const offset = (state.elapsed * 95) % chevronPeriod;
+    for (let cx = x0 - chevronPeriod; cx < endX; cx += chevronPeriod) {
+      const px = cx + offset;
+      if (px < x0 || px + 10 > endX) continue;
+      const t = (px - x0) / fullW;
+      const py = y0 + (gap.rightY - gap.leftY) * t + 11;
+      ctx.beginPath();
+      ctx.moveTo(px, py - 5);
+      ctx.lineTo(px + 8, py);
+      ctx.lineTo(px, py + 5);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Crisp illuminated driving road surface line
+    ctx.strokeStyle = isWarning
+      ? `rgba(251, 146, 60, ${blink.toFixed(3)})`
+      : bridge.flashTimer > 0
+        ? "#ffffff"
+        : "#38bdf8";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0 + 2);
+    ctx.lineTo(endX, endY + 2);
+    ctx.stroke();
+
+    // Side safety energy railing posts
+    ctx.strokeStyle = isWarning ? "rgba(251, 191, 36, 0.5)" : "rgba(125, 211, 252, 0.45)";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0 - 9);
+    ctx.lineTo(endX, endY - 9);
+    ctx.stroke();
+    for (let rx = x0 + 24; rx < endX - 8; rx += 36) {
+      const t = (rx - x0) / fullW;
+      const ry = y0 + (gap.rightY - gap.leftY) * t;
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx, ry - 9);
+      ctx.stroke();
+    }
+
+    // Leading-edge laser welder cap while deploying/retracting
+    if (status === "deploying" || status === "retracting") {
+      ctx.fillStyle = "#e0f2fe";
+      ctx.shadowColor = "#38bdf8";
+      ctx.shadowBlur = 14;
+      ctx.fillRect(endX - 4, endY - 2, 8, deckThick + 4);
+      ctx.shadowBlur = 0;
+    }
+
+    // Integrated remaining-duration progress bar beneath the deck
+    if (status === "active" || status === "warning") {
+      const ratio = clamp(timer / CONFIG.BRIDGE_ACTIVE_TIME, 0, 1);
+      const barYOff = deckThick + 5;
+      ctx.strokeStyle = "rgba(15, 23, 42, 0.9)";
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(x0 + 8, y0 + barYOff);
+      ctx.lineTo(x0 + fullW - 8, y0 + (gap.rightY - gap.leftY) + barYOff);
+      ctx.stroke();
+
+      ctx.strokeStyle = isWarning ? "#ef4444" : "#22d3ee";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(x0 + 8, y0 + barYOff);
+      ctx.lineTo(
+        x0 + 8 + (fullW - 16) * ratio,
+        y0 + (gap.rightY - gap.leftY) * ratio + barYOff
+      );
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
   function drawGapSignifiers(ctx, gap) {
     if (!isVisible(gap.x, gap.width, 60)) return;
 
+    const bridge = state.bridges[gap.index - 1];
     const midX = gap.x + gap.width / 2;
     const midY = (gap.leftY + gap.rightY) / 2;
+    const bracketY = Math.min(gap.leftY, gap.rightY) - 34;
+    const isTargeted = state.screen === "playing" && state.targetBridgeIndex === gap.index;
 
     ctx.save();
-    ctx.setLineDash([8, 8]);
-    ctx.lineDashOffset = -state.elapsed * 22;
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    ctx.moveTo(gap.x + 2, gap.leftY + 12);
-    ctx.lineTo(gap.x + gap.width - 2, gap.rightY + 12);
-    ctx.stroke();
 
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.25)";
-    ctx.beginPath();
-    ctx.moveTo(gap.x + 2, gap.leftY + CONFIG.ROAD_HEIGHT - 2);
-    ctx.lineTo(gap.x + gap.width - 2, gap.rightY + CONFIG.ROAD_HEIGHT - 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    if (!bridge || bridge.status === "inactive" || bridge.status === "cooldown") {
+      // Dashed blueprint guide line indicating bridge span placement
+      ctx.setLineDash([8, 8]);
+      ctx.lineDashOffset = -state.elapsed * 22;
+      ctx.strokeStyle = isTargeted ? "rgba(125, 211, 252, 0.95)" : "rgba(56, 189, 248, 0.45)";
+      ctx.lineWidth = isTargeted ? 2.8 : 2;
+      ctx.beginPath();
+      ctx.moveTo(gap.x + 2, gap.leftY + 12);
+      ctx.lineTo(gap.x + gap.width - 2, gap.rightY + 12);
+      ctx.stroke();
 
-    const bracketY = Math.min(gap.leftY, gap.rightY) - 34;
-    ctx.strokeStyle = "rgba(253, 224, 71, 0.65)";
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+      ctx.beginPath();
+      ctx.moveTo(gap.x + 2, gap.leftY + CONFIG.ROAD_HEIGHT - 2);
+      ctx.lineTo(gap.x + gap.width - 2, gap.rightY + CONFIG.ROAD_HEIGHT - 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Span dimension bracket above the gap
+    ctx.strokeStyle = bridge?.status === "warning"
+      ? "rgba(248, 113, 113, 0.85)"
+      : isTargeted
+        ? "rgba(56, 189, 248, 0.9)"
+        : "rgba(253, 224, 71, 0.65)";
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.moveTo(gap.x + 4, bracketY + 6);
@@ -1374,30 +1761,65 @@
     ctx.lineTo(gap.x + gap.width - 4, bracketY);
     ctx.stroke();
 
-    const badgeW = 92;
+    // Dynamic status badge
+    let badgeText = `GAP ${gap.index} • ${gap.spanMeters}m`;
+    let badgeW = 96;
+    let borderColor = "rgba(245, 158, 11, 0.85)";
+    let textColor = "#fde047";
+
+    if (bridge?.status === "active") {
+      badgeText = `BRIDGE ${gap.index} • ${bridge.timer.toFixed(1)}s`;
+      badgeW = 114;
+      borderColor = "rgba(56, 189, 248, 0.95)";
+      textColor = "#7dd3fc";
+    } else if (bridge?.status === "warning") {
+      badgeText = `CLOSING • ${bridge.timer.toFixed(1)}s`;
+      badgeW = 112;
+      borderColor = "rgba(239, 68, 68, 0.95)";
+      textColor = "#fca5a5";
+    } else if (bridge?.status === "deploying") {
+      badgeText = `DEPLOYING...`;
+      badgeW = 104;
+      borderColor = "rgba(56, 189, 248, 0.95)";
+      textColor = "#e0f2fe";
+    } else if (bridge?.status === "cooldown") {
+      badgeText = `RECHARGE ${bridge.timer.toFixed(1)}s`;
+      badgeW = 108;
+      borderColor = "rgba(148, 163, 184, 0.7)";
+      textColor = "#cbd5e1";
+    } else if (isTargeted) {
+      badgeText = `[E / B] BRIDGE ${gap.index}`;
+      badgeW = 122;
+      borderColor = "rgba(34, 211, 238, 0.95)";
+      textColor = "#e0f2fe";
+    }
+
     const badgeH = 22;
-    ctx.fillStyle = "rgba(9, 17, 34, 0.85)";
-    ctx.strokeStyle = "rgba(245, 158, 11, 0.85)";
-    ctx.lineWidth = 1.2;
+    ctx.fillStyle = "rgba(9, 17, 34, 0.88)";
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = isTargeted ? 1.8 : 1.2;
     ctx.beginPath();
     ctx.roundRect(midX - badgeW / 2, bracketY - badgeH / 2, badgeW, badgeH, 6);
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = "#fde047";
+    ctx.fillStyle = textColor;
     ctx.font = '800 10.5px "Cascadia Mono", Consolas, monospace';
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(`GAP ${gap.index} • ${gap.spanMeters}m`, midX, bracketY + 0.5);
+    ctx.fillText(badgeText, midX, bracketY + 0.5);
 
-    const bob = Math.sin(state.elapsed * 3.5 + gap.index) * 3;
-    ctx.strokeStyle = "rgba(248, 113, 113, 0.55)";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(midX - 9, midY + 56 + bob);
-    ctx.lineTo(midX, midY + 65 + bob);
-    ctx.lineTo(midX + 9, midY + 56 + bob);
-    ctx.stroke();
+    // Show subtle water-drop chevron only when gap is open/unsafe
+    if (!bridge || !isBridgeDrivable(bridge)) {
+      const bob = Math.sin(state.elapsed * 3.5 + gap.index) * 3;
+      ctx.strokeStyle = "rgba(248, 113, 113, 0.55)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(midX - 9, midY + 56 + bob);
+      ctx.lineTo(midX, midY + 65 + bob);
+      ctx.lineTo(midX + 9, midY + 56 + bob);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -1647,6 +2069,22 @@
       ctx.fillRect(px, py, pw, 5);
     }
 
+    // Render active temporary bridges directly in the minimap gaps
+    for (const b of state.bridges) {
+      if (b.status === "inactive" || b.status === "cooldown" || b.progress <= 0.05) continue;
+      const g = b.gap;
+      const gx = rect.x + padX + g.x * scaleX;
+      const gw = Math.max(2, g.width * b.progress * scaleX);
+      const y1 = rect.y + 14 + (g.leftY - 492) * 0.22;
+      const y2 = rect.y + 14 + ((g.leftY + (g.rightY - g.leftY) * b.progress) - 492) * 0.22;
+      ctx.strokeStyle = b.status === "warning" ? "#ef4444" : "#22d3ee";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(gx, y1 + 2);
+      ctx.lineTo(gx + gw, y2 + 2);
+      ctx.stroke();
+    }
+
     // Start & finish pins
     const startMx = rect.x + padX + TRACK.startX * scaleX;
     const finishMx = rect.x + padX + TRACK.finishX * scaleX;
@@ -1826,6 +2264,9 @@
     for (let i = 0; i < TRACK.platforms.length; i++) {
       drawPlatform(ctx, TRACK.platforms[i], i);
     }
+    for (const bridge of state.bridges) {
+      drawTemporaryBridge(ctx, bridge);
+    }
     for (const gap of TRACK.gaps) {
       drawGapSignifiers(ctx, gap);
     }
@@ -1930,13 +2371,18 @@
       const isUp = code === "ArrowUp" || code === "KeyW" || key === "w" || key === "W";
       const isDown = code === "ArrowDown" || code === "KeyS" || key === "s" || key === "S";
       const isBoost = code === "Space" || key === " ";
+      const isBridge = code === "KeyE" || code === "KeyB" || key === "e" || key === "E" || key === "b" || key === "B";
       const isReset = code === "KeyR" || key === "r" || key === "R";
 
       if (isRight || isLeft || isUp || isDown || isBoost) {
         event.preventDefault();
       }
 
-      if (isRight) {
+      if (isBridge && !event.repeat) {
+        triggerNearestBridge();
+      } else if (/^[1-5]$/.test(key) && !event.repeat) {
+        triggerBridgeByNumber(Number(key));
+      } else if (isRight) {
         state.keys.right = true;
         if (state.screen === "title") setScreen("playing");
       } else if (isLeft) {
