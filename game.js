@@ -35,10 +35,10 @@
     NITRO_DRAIN_RATE: 0.42,
     NITRO_RECHARGE_RATE: 0.24,
     // Temporary bridge system tuning
-    BRIDGE_DEPLOY_TIME: 0.34,
+    BRIDGE_DEPLOY_TIME: 0.48,
     BRIDGE_ACTIVE_TIME: 5.0,
     BRIDGE_WARNING_TIME: 1.6,
-    BRIDGE_RETRACT_TIME: 0.32,
+    BRIDGE_RETRACT_TIME: 0.44,
     BRIDGE_COOLDOWN_TIME: 1.15,
     BRIDGE_TRIGGER_RANGE: 620, // Distance ahead of car where E/B activates a gap bridge
   });
@@ -145,12 +145,24 @@
       index: gap.index,
       gap,
       status: "inactive", // "inactive" | "deploying" | "active" | "warning" | "retracting" | "cooldown"
-      progress: 0, // 0 = retracted, 1 = fully extended
+      rawProgress: 0, // Linear 0..1 animation clock
+      progress: 0, // Eased 0..1 visual deck extension
       timer: 0,
       slopeAngle: Math.atan2(gap.rightY - gap.leftY, gap.width),
       flashTimer: 0,
+      lockBounce: 0, // Damped spring snap on latch
+      waveProgress: 1, // Traveling energy shimmer along truss (0..1)
+      badgeShake: 0, // Subtle horizontal shake if triggered while cooling down
       carCrossed: false,
     }));
+  }
+
+  function easeOutCubic(t) {
+    return 1 - Math.pow(1 - t, 3);
+  }
+
+  function easeInCubic(t) {
+    return t * t * t;
   }
 
   window.BRIDGE_RACER_TRACK = TRACK;
@@ -178,8 +190,13 @@
     noticeTimer: 0,
     particles: [],
     skidMarks: [],
+    pulseRings: [],
+    floatingTexts: [],
     bridges: createInitialBridges(),
     targetBridgeIndex: null,
+    bridgeKeyFlash: 0,
+    shakeTime: 0,
+    shakeIntensity: 0,
     particleSpawnAccum: 0,
     keys: {
       left: false,
@@ -483,6 +500,96 @@
   function resetBridges() {
     state.bridges = createInitialBridges();
     state.targetBridgeIndex = null;
+    state.pulseRings.length = 0;
+    state.floatingTexts.length = 0;
+    state.bridgeKeyFlash = 0;
+    state.shakeTime = 0;
+    state.shakeIntensity = 0;
+  }
+
+  function spawnPulseRing(x, y, maxRadius, color, duration = 0.48) {
+    state.pulseRings.push({
+      x,
+      y,
+      radius: 6,
+      maxRadius,
+      life: duration,
+      maxLife: duration,
+      color,
+    });
+  }
+
+  function spawnFloatingText(x, y, text, color = "#7dd3fc", duration = 0.95) {
+    state.floatingTexts.push({
+      x,
+      y,
+      text,
+      color,
+      life: duration,
+      maxLife: duration,
+    });
+  }
+
+  function triggerCameraShake(intensity = 3.2, duration = 0.18) {
+    state.shakeIntensity = Math.max(state.shakeIntensity, intensity);
+    state.shakeTime = Math.max(state.shakeTime, duration);
+  }
+
+  function updateBridgeFX(dt) {
+    if (state.bridgeKeyFlash > 0) {
+      state.bridgeKeyFlash = Math.max(0, state.bridgeKeyFlash - dt);
+    }
+    if (state.shakeTime > 0) {
+      state.shakeTime = Math.max(0, state.shakeTime - dt);
+      if (state.shakeTime === 0) state.shakeIntensity = 0;
+    }
+
+    for (let i = state.pulseRings.length - 1; i >= 0; i--) {
+      const r = state.pulseRings[i];
+      r.life -= dt;
+      if (r.life <= 0) {
+        state.pulseRings.splice(i, 1);
+        continue;
+      }
+      const p = 1 - r.life / r.maxLife;
+      r.radius = 6 + (r.maxRadius - 6) * easeOutCubic(p);
+    }
+
+    for (let i = state.floatingTexts.length - 1; i >= 0; i--) {
+      const ft = state.floatingTexts[i];
+      ft.life -= dt;
+      if (ft.life <= 0) {
+        state.floatingTexts.splice(i, 1);
+        continue;
+      }
+      ft.y -= 34 * dt;
+    }
+  }
+
+  function drawBridgeFX(ctx) {
+    ctx.save();
+    for (const r of state.pulseRings) {
+      const alpha = clamp(r.life / r.maxLife, 0, 1);
+      ctx.globalAlpha = alpha * 0.85;
+      ctx.strokeStyle = r.color;
+      ctx.lineWidth = 2.5 * alpha + 0.8;
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, r.radius, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = '900 13px "Cascadia Mono", Consolas, monospace';
+    for (const ft of state.floatingTexts) {
+      const alpha = clamp(ft.life / (ft.maxLife * 0.55), 0, 1);
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = "rgba(8, 15, 29, 0.72)";
+      ctx.fillText(ft.text, ft.x + 1, ft.y + 1);
+      ctx.fillStyle = ft.color;
+      ctx.fillText(ft.text, ft.x, ft.y);
+    }
+    ctx.restore();
   }
 
   function isBridgeDrivable(bridge) {
@@ -542,22 +649,33 @@
 
   function activateBridge(bridge, isRefresh = false) {
     if (!bridge) return false;
+    state.bridgeKeyFlash = 0.28;
+    const midX = bridge.gap.x + bridge.gap.width * 0.5;
+    const topY = Math.min(bridge.gap.leftY, bridge.gap.rightY) - 56;
+
     if (bridge.status === "cooldown" || bridge.status === "retracting") {
+      bridge.badgeShake = 0.28;
+      spawnFloatingText(midX, topY, "RECHARGING", "#fbbf24", 0.75);
       showNotice(`BRIDGE ${bridge.index} RECHARGING`, 0.85);
       return false;
     }
     if (bridge.status === "inactive") {
       bridge.status = "deploying";
+      bridge.rawProgress = 0;
       bridge.progress = 0;
       bridge.timer = 0;
-      bridge.flashTimer = 0.25;
-      spawnBridgeLockSparks(bridge.gap.x + 12, bridge.gap.leftY + 8);
-      showNotice(`BRIDGE ${bridge.index} DEPLOYED!`, 1.0);
+      bridge.flashTimer = 0.28;
+      bridge.waveProgress = 0;
+      spawnBridgeLockSparks(bridge.gap.x + 10, bridge.gap.leftY + 10);
+      spawnPulseRing(bridge.gap.x + 4, bridge.gap.leftY + 10, 64, "#38bdf8", 0.48);
+      spawnFloatingText(midX, topY, "DEPLOYING...", "#7dd3fc", 0.72);
+      showNotice(`BRIDGE ${bridge.index} DEPLOYED!`, 0.95);
       return true;
     }
     if (isRefresh && (bridge.status === "active" || bridge.status === "warning")) {
-      // Allow tapping E/B again to top off a warning bridge briefly? Keep cooldown integrity:
-      showNotice(`BRIDGE ${bridge.index} ACTIVE`, 0.7);
+      bridge.badgeShake = 0.16;
+      spawnPulseRing(midX, (bridge.gap.leftY + bridge.gap.rightY) / 2, 46, "#7dd3fc", 0.34);
+      showNotice(`BRIDGE ${bridge.index} ACTIVE`, 0.65);
       return false;
     }
     return false;
@@ -608,40 +726,70 @@
       if (b.flashTimer > 0) {
         b.flashTimer = Math.max(0, b.flashTimer - dt);
       }
+      if (b.lockBounce > 0) {
+        b.lockBounce = Math.max(0, b.lockBounce - dt * 4.2);
+      }
+      if (b.badgeShake > 0) {
+        b.badgeShake = Math.max(0, b.badgeShake - dt);
+      }
+      if (b.waveProgress < 1) {
+        b.waveProgress = Math.min(1, b.waveProgress + dt * 1.9);
+      }
+
+      const midX = b.gap.x + b.gap.width * 0.5;
+      const topY = Math.min(b.gap.leftY, b.gap.rightY) - 56;
 
       if (b.status === "deploying") {
-        b.progress += dt / CONFIG.BRIDGE_DEPLOY_TIME;
-        if (b.progress >= 1) {
+        b.rawProgress += dt / CONFIG.BRIDGE_DEPLOY_TIME;
+        if (b.rawProgress >= 1) {
+          b.rawProgress = 1;
           b.progress = 1;
           b.status = "active";
           b.timer = CONFIG.BRIDGE_ACTIVE_TIME;
-          b.flashTimer = 0.25;
-          spawnBridgeLockSparks(b.gap.x + b.gap.width - 8, b.gap.rightY + 8);
+          b.flashTimer = 0.34;
+          b.lockBounce = 1.0;
+          b.waveProgress = 0;
+          spawnBridgeLockSparks(b.gap.x + b.gap.width - 6, b.gap.rightY + 10);
+          spawnPulseRing(b.gap.x + b.gap.width - 2, b.gap.rightY + 10, 74, "#4ade80", 0.52);
+          spawnFloatingText(midX, topY, "LOCKED ✓", "#4ade80", 0.85);
+          triggerCameraShake(3.2, 0.16);
+        } else {
+          b.progress = easeOutCubic(b.rawProgress);
         }
       } else if (b.status === "active") {
         b.timer -= dt;
         if (b.timer <= CONFIG.BRIDGE_WARNING_TIME) {
           b.status = "warning";
+          spawnFloatingText(midX, topY, "CLOSING!", "#fb923c", 0.85);
         }
       } else if (b.status === "warning") {
         b.timer -= dt;
         if (b.timer <= 0) {
           b.timer = 0;
           b.status = "retracting";
+          b.rawProgress = 1;
+          b.waveProgress = 0;
+          spawnPulseRing(b.gap.x + b.gap.width - 4, b.gap.rightY + 10, 52, "#ef4444", 0.42);
           showNotice(`BRIDGE ${b.index} RETRACTING!`, 0.95);
         }
       } else if (b.status === "retracting") {
-        b.progress -= dt / CONFIG.BRIDGE_RETRACT_TIME;
-        if (b.progress <= 0) {
+        b.rawProgress -= dt / CONFIG.BRIDGE_RETRACT_TIME;
+        if (b.rawProgress <= 0) {
+          b.rawProgress = 0;
           b.progress = 0;
           b.status = "cooldown";
           b.timer = CONFIG.BRIDGE_COOLDOWN_TIME;
+          spawnPulseRing(b.gap.x + 4, b.gap.leftY + 10, 44, "#94a3b8", 0.36);
+          spawnFloatingText(midX, topY, "RETRACTED", "#cbd5e1", 0.72);
+        } else {
+          b.progress = easeInCubic(b.rawProgress);
         }
       } else if (b.status === "cooldown") {
         b.timer -= dt;
         if (b.timer <= 0) {
           b.timer = 0;
           b.status = "inactive";
+          spawnPulseRing(b.gap.x + 4, b.gap.leftY + 10, 32, "#38bdf8", 0.34);
         }
       }
     }
@@ -981,6 +1129,7 @@
     state.cameraX += (state.targetCameraX - state.cameraX) * smooth;
 
     updateSkidMarks(dt);
+    updateBridgeFX(dt);
     updateParticles(dt);
     updateHudReadout();
   }
@@ -1563,30 +1712,77 @@
     ctx.fillText(plat.label, labelX + labelW / 2, roadBottom + 15.5);
   }
 
+  function drawDockingClamp(ctx, x, y, color, glowAlpha) {
+    ctx.save();
+    ctx.fillStyle = "#1e293b";
+    ctx.fillRect(x - 6, y - 4, 12, 32);
+
+    ctx.fillStyle = color;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = glowAlpha > 0.25 ? 12 : 0;
+    ctx.beginPath();
+    ctx.roundRect(x - 3, y + 3, 6, 18, 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
   function drawTemporaryBridge(ctx, bridge) {
     const { gap, status, progress, timer } = bridge;
-    if (status === "inactive" || status === "cooldown" || progress <= 0.01) return;
     if (!isVisible(gap.x, gap.width, 80)) return;
 
     const isWarning = status === "warning";
-    const shakeY = isWarning ? Math.sin(state.elapsed * 46 + bridge.index) * 1.8 : 0;
+    const isTargeted = state.screen === "playing" && state.targetBridgeIndex === bridge.index;
+
+    // Hydraulic docking clamps mounted permanently on both gap lips
+    let clampColor = "#475569";
+    let clampGlow = 0.1;
+    if (status === "active") {
+      clampColor = "#4ade80";
+      clampGlow = 0.9;
+    } else if (status === "deploying") {
+      clampColor = "#38bdf8";
+      clampGlow = 0.9;
+    } else if (isWarning || status === "retracting") {
+      clampColor = "#ef4444";
+      clampGlow = 0.9;
+    } else if (status === "cooldown") {
+      clampColor = "#f59e0b";
+      clampGlow = 0.45;
+    } else if (isTargeted) {
+      clampColor = "#7dd3fc";
+      clampGlow = 0.75;
+    }
+    drawDockingClamp(ctx, gap.x + 2, gap.leftY, clampColor, clampGlow);
+    drawDockingClamp(ctx, gap.x + gap.width - 2, gap.rightY, clampColor, clampGlow);
+
+    if (status === "inactive" || status === "cooldown" || progress <= 0.01) return;
+
+    const shakeY = isWarning ? Math.sin(state.elapsed * 46 + bridge.index) * 1.9 : 0;
+    const bounceY = bridge.lockBounce > 0
+      ? Math.sin(bridge.lockBounce * Math.PI * 3) * bridge.lockBounce * 3.8
+      : 0;
     const blink = isWarning ? 0.55 + 0.45 * Math.sin(state.elapsed * 18) : 1;
 
     const x0 = gap.x - 4;
-    const y0 = gap.leftY + shakeY;
+    const y0 = gap.leftY + shakeY + bounceY;
     const fullW = gap.width + 8;
     const endX = x0 + fullW * progress;
     const endY = y0 + (gap.rightY - gap.leftY) * progress;
     const deckThick = 24;
 
     ctx.save();
+    if (status === "retracting") {
+      ctx.globalAlpha = clamp(0.35 + progress * 0.65, 0.35, 1);
+    }
 
     // Subtle glowing under-truss silhouette
     const glowColor = isWarning
-      ? `rgba(249, 115, 22, ${(0.28 * blink).toFixed(3)})`
-      : "rgba(56, 189, 248, 0.24)";
+      ? `rgba(249, 115, 22, ${(0.3 * blink).toFixed(3)})`
+      : bridge.flashTimer > 0
+        ? "rgba(74, 222, 128, 0.45)"
+        : "rgba(56, 189, 248, 0.28)";
     ctx.strokeStyle = glowColor;
-    ctx.lineWidth = 10;
+    ctx.lineWidth = 11;
     ctx.beginPath();
     ctx.moveTo(x0, y0 + 12);
     ctx.lineTo(endX, endY + 12);
@@ -1605,6 +1801,10 @@
       deckGrad.addColorStop(0, "#7c2d12");
       deckGrad.addColorStop(0.45, "#431407");
       deckGrad.addColorStop(1, "#1c1917");
+    } else if (bridge.flashTimer > 0 && status === "active") {
+      deckGrad.addColorStop(0, "#065f46");
+      deckGrad.addColorStop(0.5, "#0f2942");
+      deckGrad.addColorStop(1, "#0b1a2e");
     } else {
       deckGrad.addColorStop(0, "#1e3a5f");
       deckGrad.addColorStop(0.5, "#0f2942");
@@ -1613,12 +1813,12 @@
     ctx.fillStyle = deckGrad;
     ctx.fill();
 
-    // Diagonal truss lattice inside the extending bridge
+    // Clipped truss, wave shimmer, and chevrons
     ctx.save();
     ctx.clip();
     ctx.strokeStyle = isWarning
       ? `rgba(251, 146, 60, ${(0.65 * blink).toFixed(3)})`
-      : "rgba(56, 189, 248, 0.45)";
+      : "rgba(56, 189, 248, 0.48)";
     ctx.lineWidth = 2;
     const step = 28;
     ctx.beginPath();
@@ -1634,6 +1834,17 @@
       ctx.lineTo(sx + step, sy3 + deckThick);
     }
     ctx.stroke();
+
+    // Traveling light wave across bridge upon activation/lock-in
+    if (bridge.waveProgress < 1) {
+      const waveX = x0 + fullW * bridge.waveProgress;
+      const waveGrad = ctx.createLinearGradient(waveX - 42, 0, waveX + 42, 0);
+      waveGrad.addColorStop(0, "rgba(255, 255, 255, 0)");
+      waveGrad.addColorStop(0.5, isWarning || status === "retracting" ? "rgba(251, 146, 60, 0.55)" : "rgba(186, 230, 253, 0.6)");
+      waveGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
+      ctx.fillStyle = waveGrad;
+      ctx.fillRect(waveX - 42, Math.min(y0, endY) - 4, 84, Math.abs(endY - y0) + deckThick + 12);
+    }
 
     // Animated directional drive chevrons along the bridge surface
     ctx.strokeStyle = isWarning ? "#fde047" : "#7dd3fc";
@@ -1657,7 +1868,7 @@
     ctx.strokeStyle = isWarning
       ? `rgba(251, 146, 60, ${blink.toFixed(3)})`
       : bridge.flashTimer > 0
-        ? "#ffffff"
+        ? "#86efac"
         : "#38bdf8";
     ctx.lineWidth = 4;
     ctx.beginPath();
@@ -1665,28 +1876,51 @@
     ctx.lineTo(endX, endY + 2);
     ctx.stroke();
 
-    // Side safety energy railing posts
-    ctx.strokeStyle = isWarning ? "rgba(251, 191, 36, 0.5)" : "rgba(125, 211, 252, 0.45)";
+    // Tire contact glow when the car rolls across this active bridge
+    if (
+      state.car.grounded &&
+      !state.car.splashed &&
+      state.car.x >= gap.x - 16 &&
+      state.car.x <= gap.x + gap.width + 16
+    ) {
+      const cy = getBridgeSurfaceYAt(bridge, state.car.x) + shakeY + bounceY;
+      const tireGlow = ctx.createRadialGradient(state.car.x, cy + 2, 4, state.car.x, cy + 2, 62);
+      tireGlow.addColorStop(0, "rgba(186, 230, 253, 0.7)");
+      tireGlow.addColorStop(1, "rgba(56, 189, 248, 0)");
+      ctx.fillStyle = tireGlow;
+      ctx.fillRect(state.car.x - 62, cy - 10, 124, 24);
+    }
+
+    // Sequential pop-up safety railing posts rising behind the bridge head
+    ctx.strokeStyle = isWarning ? "rgba(251, 191, 36, 0.55)" : "rgba(125, 211, 252, 0.55)";
     ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.moveTo(x0, y0 - 9);
-    ctx.lineTo(endX, endY - 9);
-    ctx.stroke();
-    for (let rx = x0 + 24; rx < endX - 8; rx += 36) {
+    const postSpacing = 36;
+    let lastTopX = x0;
+    let lastTopY = y0 - 9 * clamp(progress * 4, 0, 1);
+    for (let rx = x0 + 24; rx < endX - 6; rx += postSpacing) {
       const t = (rx - x0) / fullW;
+      const postRise = easeOutCubic(clamp((progress - t) * 4.5, 0, 1));
       const ry = y0 + (gap.rightY - gap.leftY) * t;
+      const topY = ry - 10 * postRise;
       ctx.beginPath();
       ctx.moveTo(rx, ry);
-      ctx.lineTo(rx, ry - 9);
+      ctx.lineTo(rx, topY);
       ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(lastTopX, lastTopY);
+      ctx.lineTo(rx, topY);
+      ctx.stroke();
+      lastTopX = rx;
+      lastTopY = topY;
     }
 
     // Leading-edge laser welder cap while deploying/retracting
     if (status === "deploying" || status === "retracting") {
       ctx.fillStyle = "#e0f2fe";
-      ctx.shadowColor = "#38bdf8";
-      ctx.shadowBlur = 14;
-      ctx.fillRect(endX - 4, endY - 2, 8, deckThick + 4);
+      ctx.shadowColor = status === "retracting" ? "#f97316" : "#38bdf8";
+      ctx.shadowBlur = 16;
+      ctx.fillRect(endX - 4, endY - 3, 8, deckThick + 6);
       ctx.shadowBlur = 0;
     }
 
@@ -1723,6 +1957,9 @@
     const midY = (gap.leftY + gap.rightY) / 2;
     const bracketY = Math.min(gap.leftY, gap.rightY) - 34;
     const isTargeted = state.screen === "playing" && state.targetBridgeIndex === gap.index;
+    const shakeOffsetX = bridge && bridge.badgeShake > 0
+      ? Math.sin(state.elapsed * 58) * bridge.badgeShake * 18
+      : 0;
 
     ctx.save();
 
@@ -1737,11 +1974,26 @@
       ctx.lineTo(gap.x + gap.width - 2, gap.rightY + 12);
       ctx.stroke();
 
-      ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
-      ctx.beginPath();
-      ctx.moveTo(gap.x + 2, gap.leftY + CONFIG.ROAD_HEIGHT - 2);
-      ctx.lineTo(gap.x + gap.width - 2, gap.rightY + CONFIG.ROAD_HEIGHT - 2);
-      ctx.stroke();
+      // Diegetic cooldown recharge fill bar sweeping smoothly across the gap
+      if (bridge?.status === "cooldown") {
+        const chargeRatio = clamp(1 - bridge.timer / CONFIG.BRIDGE_COOLDOWN_TIME, 0, 1);
+        ctx.setLineDash([]);
+        ctx.strokeStyle = "rgba(245, 158, 11, 0.85)";
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(gap.x + 4, gap.leftY + 12);
+        ctx.lineTo(
+          gap.x + 4 + (gap.width - 8) * chargeRatio,
+          gap.leftY + 12 + (gap.rightY - gap.leftY) * chargeRatio
+        );
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+        ctx.beginPath();
+        ctx.moveTo(gap.x + 2, gap.leftY + CONFIG.ROAD_HEIGHT - 2);
+        ctx.lineTo(gap.x + gap.width - 2, gap.rightY + CONFIG.ROAD_HEIGHT - 2);
+        ctx.stroke();
+      }
       ctx.setLineDash([]);
     }
 
@@ -1770,8 +2022,8 @@
     if (bridge?.status === "active") {
       badgeText = `BRIDGE ${gap.index} • ${bridge.timer.toFixed(1)}s`;
       badgeW = 114;
-      borderColor = "rgba(56, 189, 248, 0.95)";
-      textColor = "#7dd3fc";
+      borderColor = bridge.flashTimer > 0 ? "rgba(74, 222, 128, 1)" : "rgba(56, 189, 248, 0.95)";
+      textColor = bridge.flashTimer > 0 ? "#86efac" : "#7dd3fc";
     } else if (bridge?.status === "warning") {
       badgeText = `CLOSING • ${bridge.timer.toFixed(1)}s`;
       badgeW = 112;
@@ -1782,11 +2034,16 @@
       badgeW = 104;
       borderColor = "rgba(56, 189, 248, 0.95)";
       textColor = "#e0f2fe";
+    } else if (bridge?.status === "retracting") {
+      badgeText = `RETRACTING`;
+      badgeW = 102;
+      borderColor = "rgba(249, 115, 22, 0.9)";
+      textColor = "#fed7aa";
     } else if (bridge?.status === "cooldown") {
       badgeText = `RECHARGE ${bridge.timer.toFixed(1)}s`;
       badgeW = 108;
-      borderColor = "rgba(148, 163, 184, 0.7)";
-      textColor = "#cbd5e1";
+      borderColor = "rgba(245, 158, 11, 0.78)";
+      textColor = "#fde68a";
     } else if (isTargeted) {
       badgeText = `[E / B] BRIDGE ${gap.index}`;
       badgeW = 122;
@@ -1794,12 +2051,16 @@
       textColor = "#e0f2fe";
     }
 
+    const pulseScale = isTargeted ? 1 + Math.sin(state.elapsed * 7) * 0.04 : 1;
     const badgeH = 22;
+    ctx.save();
+    ctx.translate(midX + shakeOffsetX, bracketY);
+    ctx.scale(pulseScale, pulseScale);
     ctx.fillStyle = "rgba(9, 17, 34, 0.88)";
     ctx.strokeStyle = borderColor;
-    ctx.lineWidth = isTargeted ? 1.8 : 1.2;
+    ctx.lineWidth = isTargeted || bridge?.flashTimer > 0 ? 2 : 1.2;
     ctx.beginPath();
-    ctx.roundRect(midX - badgeW / 2, bracketY - badgeH / 2, badgeW, badgeH, 6);
+    ctx.roundRect(-badgeW / 2, -badgeH / 2, badgeW, badgeH, 6);
     ctx.fill();
     ctx.stroke();
 
@@ -1807,7 +2068,8 @@
     ctx.font = '800 10.5px "Cascadia Mono", Consolas, monospace';
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(badgeText, midX, bracketY + 0.5);
+    ctx.fillText(badgeText, 0, 0.5);
+    ctx.restore();
 
     // Show subtle water-drop chevron only when gap is open/unsafe
     if (!bridge || !isBridgeDrivable(bridge)) {
@@ -2136,21 +2398,27 @@
     const panelY = mapRect.y + 3;
     const panelH = 26;
 
-    // Left: live Brake / Reverse / Gas pedal indicators
-    const leftX = mapRect.x - 166;
+    // Left: live Brake / Reverse / Gas / Bridge trigger indicators
+    const leftX = mapRect.x - 210;
     ctx.save();
     ctx.fillStyle = "rgba(9, 17, 34, 0.78)";
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.strokeStyle = state.bridgeKeyFlash > 0 ? "rgba(56, 189, 248, 0.7)" : "rgba(255, 255, 255, 0.14)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(leftX, panelY, 152, panelH, 8);
+    ctx.roundRect(leftX, panelY, 196, panelH, 8);
     ctx.fill();
     ctx.stroke();
 
     const pills = [
-      { label: "REV", active: state.controlsActive.reverse, color: "#38bdf8", x: leftX + 28 },
-      { label: "BRK", active: state.controlsActive.brake, color: "#ef4444", x: leftX + 76 },
-      { label: "GAS", active: state.controlsActive.accel, color: "#22c55e", x: leftX + 124 },
+      { label: "REV", active: state.controlsActive.reverse, color: "#38bdf8", x: leftX + 27 },
+      { label: "BRK", active: state.controlsActive.brake, color: "#ef4444", x: leftX + 74 },
+      { label: "GAS", active: state.controlsActive.accel, color: "#22c55e", x: leftX + 121 },
+      {
+        label: "BRG",
+        active: state.bridgeKeyFlash > 0 || state.targetBridgeIndex != null,
+        color: state.bridgeKeyFlash > 0 ? "#4ade80" : "#38bdf8",
+        x: leftX + 168,
+      },
     ];
     ctx.font = '800 9.5px "Cascadia Mono", Consolas, monospace';
     ctx.textAlign = "center";
@@ -2259,7 +2527,14 @@
     drawWater(ctx);
 
     ctx.save();
-    ctx.translate(-Math.round(state.cameraX), 0);
+    let shakeX = 0;
+    let shakeY = 0;
+    if (state.shakeTime > 0 && state.shakeIntensity > 0) {
+      const decay = state.shakeTime / 0.18;
+      shakeX = (Math.random() - 0.5) * 2 * state.shakeIntensity * clamp(decay, 0, 1);
+      shakeY = (Math.random() - 0.5) * 2 * state.shakeIntensity * clamp(decay, 0, 1);
+    }
+    ctx.translate(-Math.round(state.cameraX) + shakeX, shakeY);
 
     for (let i = 0; i < TRACK.platforms.length; i++) {
       drawPlatform(ctx, TRACK.platforms[i], i);
@@ -2272,6 +2547,7 @@
     }
     drawSkidMarks(ctx);
     drawRaceCar(ctx);
+    drawBridgeFX(ctx);
     drawParticles(ctx);
 
     ctx.restore();
