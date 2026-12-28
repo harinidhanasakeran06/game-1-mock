@@ -14,14 +14,26 @@
     ROAD_HEIGHT: 46,
     GIRDER_HEIGHT: 30,
     PIXELS_PER_METER: 10,
-    CAMERA_PAN_SPEED: 680,
-    TOUR_SPEED: 220,
+    GRAVITY: 1380,
+    // Vehicle tuning
+    CAR_HALF_WIDTH: 76,
+    CAR_WHEEL_RADIUS: 15,
+    CAR_WHEEL_OFFSET_X: 48,
+    CAR_ROAD_RIDE_HEIGHT: 32, // Distance from platform top surface to car body baseline
+    CAR_ACCEL: 560,
+    CAR_REVERSE_ACCEL: 380,
+    CAR_BRAKE_DECEL: 820,
+    CAR_BOOST_ACCEL: 940,
+    CAR_FRICTION: 320,
+    CAR_MAX_SPEED: 520, // ~187 km/h
+    CAR_BOOST_MAX_SPEED: 680, // ~245 km/h
+    CAR_MAX_REVERSE: -210, // ~-75 km/h
+    KMH_SCALE: 0.36,
+    SPLASH_RESPAWN_DELAY: 1.15,
   });
 
   // =========================================================================
   // Racing Track Blueprint (World Coordinates)
-  // Designed with explicit road platforms, starting grid, finish line,
-  // and open water gaps between platforms for the bridge-crossing challenge.
   // =========================================================================
   const PLATFORMS = [
     {
@@ -31,7 +43,7 @@
       width: 650,
       y: 500,
       type: "start",
-      startLineX: 250,
+      startLineX: 280,
       lampSpacing: 170,
     },
     {
@@ -84,7 +96,7 @@
     },
   ];
 
-  // Derive gaps directly from consecutive platforms so track geometry stays coupled
+  // Derive gaps directly from consecutive platforms
   const GAPS = [];
   for (let i = 0; i < PLATFORMS.length - 1; i++) {
     const left = PLATFORMS[i];
@@ -109,11 +121,12 @@
     totalWidth: LAST_PLATFORM.x + LAST_PLATFORM.width,
     startX: PLATFORMS[0].startLineX,
     finishX: LAST_PLATFORM.finishLineX,
-    carSpawnX: 335,
+    // Position car cleanly inside the starting grid box with its nose right at the start line
+    carSpawnX: PLATFORMS[0].startLineX - 86,
+    carSpawnY: PLATFORMS[0].y + CONFIG.CAR_ROAD_RIDE_HEIGHT,
     maxCameraX: Math.max(0, LAST_PLATFORM.x + LAST_PLATFORM.width - CONFIG.WIDTH),
   });
 
-  // Expose read-only track blueprint for inspection & future gameplay phases
   window.BRIDGE_RACER_TRACK = TRACK;
 
   // =========================================================================
@@ -128,19 +141,39 @@
     lastTimestamp: 0,
     elapsed: 0,
     rafId: null,
-    screen: "title", // "title" | "track-preview"
-    autoTour: false,
-    tourDir: 1,
+    screen: "title", // "title" | "playing"
     soundEnabled: true,
     cameraX: 0,
     targetCameraX: 0,
+    cameraOverrideX: null, // Used briefly if user clicks the minimap to peek ahead
+    bestScore: 0,
+    score: 0,
+    noticeText: "",
+    noticeTimer: 0,
+    particles: [],
+    particleSpawnAccum: 0,
     keys: {
       left: false,
       right: false,
+      up: false,
+      down: false,
+      boost: false,
     },
     car: {
       x: TRACK.carSpawnX,
-      y: PLATFORMS[0].y + 32,
+      y: TRACK.carSpawnY,
+      vx: 0,
+      vy: 0,
+      angle: 0,
+      pitchOffset: 0,
+      wheelAngle: 0,
+      grounded: true,
+      braking: false,
+      boosting: false,
+      throttleActive: false,
+      splashed: false,
+      respawnTimer: 0,
+      maxXReached: TRACK.carSpawnX,
       speedKmh: 0,
     },
     ui: {
@@ -155,6 +188,8 @@
       screenStatus: null,
     },
   };
+
+  window.BRIDGE_RACER_STATE = state;
 
   // Deterministic scenery layers
   const SCENE_DATA = {
@@ -223,7 +258,7 @@
   }
 
   // =========================================================================
-  // Canvas Sizing & View State
+  // Canvas Sizing, Screen Transitions & Vehicle Reset
   // =========================================================================
   function resizeCanvas() {
     if (!state.canvas || !state.ctx) return;
@@ -240,11 +275,55 @@
   function updateStatusBadge() {
     if (!state.ui.screenStatus) return;
     if (state.screen === "title") {
-      state.ui.screenStatus.textContent = `TRACK READY • ${TRACK.gaps.length} GAPS`;
+      state.ui.screenStatus.textContent = "VEHICLE READY • START GRID";
       return;
     }
-    const mode = state.autoTour ? "TRACK TOUR" : "MANUAL PAN";
-    state.ui.screenStatus.textContent = `${mode} • ${Math.round(TRACK.totalWidth / CONFIG.PIXELS_PER_METER)}m`;
+    if (state.car.splashed) {
+      state.ui.screenStatus.textContent = "WATER HAZARD • RESPAWNING";
+      return;
+    }
+    if (state.car.boosting) {
+      state.ui.screenStatus.textContent = "NITRO BOOST • ACTIVE";
+      return;
+    }
+    if (!state.car.grounded) {
+      state.ui.screenStatus.textContent = "AIRBORNE • MIND THE GAP";
+      return;
+    }
+    state.ui.screenStatus.textContent = "DRIVING • R TO RESET";
+  }
+
+  function showNotice(text, duration = 1.6) {
+    state.noticeText = text;
+    state.noticeTimer = duration;
+  }
+
+  function resetVehicle(keepMessage = false) {
+    const c = state.car;
+    c.x = TRACK.carSpawnX;
+    c.y = TRACK.carSpawnY;
+    c.vx = 0;
+    c.vy = 0;
+    c.angle = 0;
+    c.pitchOffset = 0;
+    c.wheelAngle = 0;
+    c.grounded = true;
+    c.braking = false;
+    c.boosting = false;
+    c.throttleActive = false;
+    c.splashed = false;
+    c.respawnTimer = 0;
+    c.maxXReached = TRACK.carSpawnX;
+    c.speedKmh = 0;
+    state.score = 0;
+    state.cameraOverrideX = null;
+    state.targetCameraX = 0;
+    state.particles.length = 0;
+
+    if (!keepMessage) {
+      showNotice("RESET TO START", 1.0);
+    }
+    updateStatusBadge();
   }
 
   function setScreen(nextScreen) {
@@ -256,11 +335,11 @@
     }
 
     if (isTitle) {
-      state.autoTour = false;
-      state.targetCameraX = 0;
+      resetVehicle(true);
+      state.noticeTimer = 0;
     } else {
-      state.autoTour = true;
-      state.tourDir = 1;
+      state.cameraOverrideX = null;
+      showNotice("GO!", 1.1);
     }
     updateStatusBadge();
   }
@@ -270,60 +349,299 @@
   }
 
   function updateHudReadout() {
-    // Show camera center progress in meters along the track (relative to start line)
-    const viewMeters = Math.max(
+    const distanceMeters = Math.max(
       0,
-      Math.round((state.cameraX + CONFIG.WIDTH * 0.25 - TRACK.startX) / CONFIG.PIXELS_PER_METER)
+      Math.round((state.car.x - TRACK.carSpawnX) / CONFIG.PIXELS_PER_METER)
     );
-    const totalMeters = Math.round((TRACK.finishX - TRACK.startX) / CONFIG.PIXELS_PER_METER);
+    const totalMeters = Math.round((TRACK.finishX - TRACK.carSpawnX) / CONFIG.PIXELS_PER_METER);
 
     if (state.ui.hudDistance) {
-      state.ui.hudDistance.innerHTML = `${formatNumber(Math.min(viewMeters, totalMeters), 4)}<small>m</small>`;
+      state.ui.hudDistance.innerHTML = `${formatNumber(Math.min(distanceMeters, totalMeters), 4)}<small>m</small>`;
     }
     if (state.ui.hudSpeed) {
-      state.ui.hudSpeed.innerHTML = `${Math.round(state.car.speedKmh)}<small>km/h</small>`;
+      state.ui.hudSpeed.innerHTML = `${Math.round(Math.abs(state.car.speedKmh))}<small>km/h</small>`;
+    }
+    if (state.ui.hudScore) {
+      state.ui.hudScore.textContent = formatNumber(state.score, 5);
+    }
+    if (state.ui.hudBest) {
+      state.ui.hudBest.textContent = formatNumber(state.bestScore, 5);
     }
   }
 
   // =========================================================================
-  // Update Loop
+  // Particle Effects
+  // =========================================================================
+  function spawnParticle(x, y, vx, vy, size, life, color, gravity = 0) {
+    if (state.particles.length > 90) {
+      state.particles.shift();
+    }
+    state.particles.push({
+      x,
+      y,
+      vx,
+      vy,
+      size,
+      life,
+      maxLife: life,
+      color,
+      gravity,
+    });
+  }
+
+  function spawnWaterSplash(x, y) {
+    for (let i = 0; i < 24; i++) {
+      const spread = (Math.random() - 0.5) * 320;
+      const upVel = -(180 + Math.random() * 290);
+      const size = 3 + Math.random() * 5.5;
+      const color = i % 3 === 0 ? "#e0f2fe" : "#38bdf8";
+      spawnParticle(x + (Math.random() - 0.5) * 70, y, spread, upVel, size, 0.55 + Math.random() * 0.45, color, 680);
+    }
+  }
+
+  function updateParticles(dt) {
+    for (let i = state.particles.length - 1; i >= 0; i--) {
+      const p = state.particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        state.particles.splice(i, 1);
+        continue;
+      }
+      p.vy += p.gravity * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+  }
+
+  function drawParticles(ctx) {
+    ctx.save();
+    for (const p of state.particles) {
+      const alpha = clamp(p.life / p.maxLife, 0, 1);
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size * (0.55 + 0.45 * alpha), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Platform Lookup & Basic Vehicle Physics
+  // =========================================================================
+  function getPlatformUnderCar(carX, prevY) {
+    // Small wheelbase overlap so car feels solid right to the edge before dropping
+    const leftWheel = carX - 30;
+    const rightWheel = carX + 30;
+
+    for (const p of TRACK.platforms) {
+      if (rightWheel >= p.x && leftWheel <= p.x + p.width) {
+        const surfaceY = p.y + CONFIG.CAR_ROAD_RIDE_HEIGHT;
+        // Allow landing from slightly above or staying glued on current deck
+        if (prevY <= surfaceY + 26) {
+          return { platform: p, surfaceY };
+        }
+      }
+    }
+    return null;
+  }
+
+  function updateVehicle(dt) {
+    const c = state.car;
+
+    // Splash respawn countdown
+    if (c.splashed) {
+      c.respawnTimer -= dt;
+      c.speedKmh = 0;
+      if (c.respawnTimer <= 0) {
+        resetVehicle(true);
+        showNotice("RESPAWNED AT START", 1.1);
+      }
+      return;
+    }
+
+    const wantForward = state.keys.right || state.keys.up;
+    const wantLeft = state.keys.left;
+    const wantBrake = state.keys.down;
+    const wantBoost = state.keys.boost;
+
+    c.braking = false;
+    c.boosting = false;
+    c.throttleActive = false;
+
+    if (c.grounded) {
+      if (wantForward && !wantLeft) {
+        c.throttleActive = true;
+        c.boosting = wantBoost;
+        const accel = c.boosting ? CONFIG.CAR_BOOST_ACCEL : CONFIG.CAR_ACCEL;
+        const maxSpeed = c.boosting ? CONFIG.CAR_BOOST_MAX_SPEED : CONFIG.CAR_MAX_SPEED;
+        c.vx = Math.min(c.vx + accel * dt, maxSpeed);
+      } else if (wantLeft) {
+        if (c.vx > 18) {
+          c.braking = true;
+          c.vx = Math.max(0, c.vx - CONFIG.CAR_BRAKE_DECEL * dt);
+        } else {
+          c.vx = Math.max(CONFIG.CAR_MAX_REVERSE, c.vx - CONFIG.CAR_REVERSE_ACCEL * dt);
+        }
+      } else if (wantBrake) {
+        c.braking = Math.abs(c.vx) > 8;
+        if (c.vx > 0) {
+          c.vx = Math.max(0, c.vx - CONFIG.CAR_BRAKE_DECEL * dt);
+        } else if (c.vx < 0) {
+          c.vx = Math.min(0, c.vx + CONFIG.CAR_BRAKE_DECEL * dt);
+        }
+      } else {
+        // Gentle rolling friction when coasting
+        if (c.vx > 0) {
+          c.vx = Math.max(0, c.vx - CONFIG.CAR_FRICTION * dt);
+        } else if (c.vx < 0) {
+          c.vx = Math.min(0, c.vx + CONFIG.CAR_FRICTION * dt);
+        }
+      }
+    } else {
+      // Minimal horizontal air drag when crossing over gaps
+      c.vx *= Math.pow(0.96, dt * 60);
+      c.vy += CONFIG.GRAVITY * dt;
+    }
+
+    // Integrate position
+    const prevY = c.y;
+    c.x += c.vx * dt;
+    c.y += c.vy * dt;
+
+    // World horizontal bounds (left start abutment & right finish barrier wall)
+    const minX = 96;
+    const maxX = TRACK.totalWidth - 110;
+    if (c.x < minX) {
+      c.x = minX;
+      if (c.vx < 0) c.vx = 0;
+    } else if (c.x > maxX) {
+      c.x = maxX;
+      if (c.vx > 0) c.vx = 0;
+    }
+
+    // Ground collision check against track platforms
+    const support = getPlatformUnderCar(c.x, prevY);
+    if (support && c.y >= support.surfaceY && c.vy >= 0) {
+      c.y = support.surfaceY;
+      c.vy = 0;
+      c.grounded = true;
+    } else if (!support) {
+      c.grounded = false;
+    }
+
+    // Check water hazard splash below deck
+    if (!c.grounded && c.y > CONFIG.WATER_Y + 34) {
+      c.splashed = true;
+      c.respawnTimer = CONFIG.SPLASH_RESPAWN_DELAY;
+      c.vx = 0;
+      c.vy = 0;
+      spawnWaterSplash(c.x, CONFIG.WATER_Y + 26);
+      showNotice("SPLASH! MIND THE GAP", CONFIG.SPLASH_RESPAWN_DELAY);
+      updateStatusBadge();
+      return;
+    }
+
+    // Wheel rotation directly follows horizontal distance traveled
+    c.wheelAngle += (c.vx * dt) / CONFIG.CAR_WHEEL_RADIUS;
+    c.speedKmh = c.vx * CONFIG.KMH_SCALE;
+
+    // Dynamic chassis pitch (nose lift on accel, nose dive on brake, pitch follows velocity airborne)
+    let targetAngle = 0;
+    if (!c.grounded) {
+      targetAngle = clamp(c.vy / 850, -0.18, 0.34);
+    } else if (c.braking) {
+      targetAngle = 0.032;
+    } else if (c.boosting) {
+      targetAngle = -0.028;
+    } else if (c.throttleActive && c.vx < CONFIG.CAR_MAX_SPEED - 15) {
+      targetAngle = -0.014;
+    }
+    c.angle += (targetAngle - c.angle) * Math.min(1, dt * 10);
+
+    // Track progress score based on furthest distance forward
+    if (c.x > c.maxXReached) {
+      c.maxXReached = c.x;
+      const distMeters = Math.max(0, (c.maxXReached - TRACK.carSpawnX) / CONFIG.PIXELS_PER_METER);
+      state.score = Math.round(distMeters * 10);
+      if (state.score > state.bestScore) {
+        state.bestScore = state.score;
+      }
+    }
+
+    // Emit subtle tire dust / boost sparks
+    state.particleSpawnAccum += dt;
+    if (c.grounded && state.particleSpawnAccum >= 0.045) {
+      if ((c.throttleActive && Math.abs(c.vx) > 25) || c.braking) {
+        state.particleSpawnAccum = 0;
+        const smokeColor = c.boosting
+          ? "rgba(56, 189, 248, 0.85)"
+          : c.braking
+            ? "rgba(226, 232, 240, 0.55)"
+            : "rgba(203, 213, 225, 0.32)";
+        spawnParticle(
+          c.x - 58,
+          c.y + 4,
+          -c.vx * 0.12 - (20 + Math.random() * 40),
+          -18 - Math.random() * 24,
+          c.boosting ? 4.2 : 5,
+          0.32 + Math.random() * 0.18,
+          smokeColor,
+          -18
+        );
+      }
+    }
+  }
+
+  // =========================================================================
+  // Main Update Loop
   // =========================================================================
   function update(dt) {
     state.elapsed += dt;
 
-    if (state.screen === "track-preview") {
-      const manualInput = (state.keys.right ? 1 : 0) - (state.keys.left ? 1 : 0);
-      if (manualInput !== 0) {
-        state.autoTour = false;
+    if (state.noticeTimer > 0) {
+      state.noticeTimer = Math.max(0, state.noticeTimer - dt);
+    }
+
+    if (state.screen === "playing") {
+      updateVehicle(dt);
+
+      // Clear minimap peek if player actively drives
+      if (
+        state.keys.left ||
+        state.keys.right ||
+        state.keys.up ||
+        state.keys.down ||
+        state.keys.boost
+      ) {
+        state.cameraOverrideX = null;
+      }
+
+      if (state.cameraOverrideX != null) {
+        state.targetCameraX = state.cameraOverrideX;
+      } else {
+        // Keep car near left-third with dynamic forward look-ahead
+        const lookAhead = clamp(state.car.vx * 0.3, -40, 150);
         state.targetCameraX = clamp(
-          state.targetCameraX + manualInput * CONFIG.CAMERA_PAN_SPEED * dt,
+          state.car.x - CONFIG.WIDTH * 0.28 + lookAhead,
           0,
           TRACK.maxCameraX
         );
-        updateStatusBadge();
-      } else if (state.autoTour) {
-        state.targetCameraX += state.tourDir * CONFIG.TOUR_SPEED * dt;
-        if (state.targetCameraX >= TRACK.maxCameraX) {
-          state.targetCameraX = TRACK.maxCameraX;
-          state.tourDir = -1;
-        } else if (state.targetCameraX <= 0) {
-          state.targetCameraX = 0;
-          state.tourDir = 1;
-        }
       }
+      updateStatusBadge();
     } else {
       state.targetCameraX = 0;
     }
 
-    // Smooth camera follow
-    const smooth = 1 - Math.exp(-8 * dt);
+    const smooth = 1 - Math.exp(-7.5 * dt);
     state.cameraX += (state.targetCameraX - state.cameraX) * smooth;
 
+    updateParticles(dt);
     updateHudReadout();
   }
 
   // =========================================================================
-  // Background Scenery Rendering (with parallax tied to cameraX)
+  // Background Scenery Rendering
   // =========================================================================
   function drawSky(ctx) {
     const sky = ctx.createLinearGradient(0, 0, 0, CONFIG.HORIZON_Y);
@@ -335,7 +653,6 @@
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HORIZON_Y + 4);
 
-    // Upper-sky stars
     ctx.save();
     for (const s of SCENE_DATA.stars) {
       const alpha = 0.25 + 0.65 * (0.5 + 0.5 * Math.sin(state.elapsed * s.speed + s.phase));
@@ -346,7 +663,6 @@
     }
     ctx.restore();
 
-    // Horizon sun disc (subtle horizontal parallax)
     const sunX = CONFIG.WIDTH * 0.5 - state.cameraX * 0.025 + 48;
     const sunY = CONFIG.HORIZON_Y - 12;
 
@@ -407,7 +723,6 @@
   }
 
   function drawMountains(ctx) {
-    // Distant ridge with soft parallax tiling
     const farShift = -(state.cameraX * 0.12) % CONFIG.WIDTH;
     ctx.fillStyle = "#1c2440";
     for (let rep = -1; rep <= 1; rep++) {
@@ -426,7 +741,6 @@
       ctx.fill();
     }
 
-    // Closer headland ridge
     const nearShift = -(state.cameraX * 0.22) % CONFIG.WIDTH;
     ctx.fillStyle = "#111a31";
     for (let rep = -1; rep <= 1; rep++) {
@@ -486,7 +800,6 @@
     ctx.fillStyle = water;
     ctx.fillRect(0, waterTop, CONFIG.WIDTH, waterH);
 
-    // Sun reflection path in water
     const sunX = CONFIG.WIDTH * 0.5 - state.cameraX * 0.025 + 48;
     ctx.save();
     for (let i = 0; i < 24; i++) {
@@ -501,7 +814,6 @@
       ctx.fillRect(sunX - halfW + drift, y, halfW * 2, 2 + progress * 2.4);
     }
 
-    // Parallax water streaks so camera panning feels anchored over the river
     ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
     const wrapW = CONFIG.WIDTH + 240;
     for (let i = 0; i < 16; i++) {
@@ -514,32 +826,28 @@
   }
 
   // =========================================================================
-  // Track Rendering (World Space translated by -cameraX)
+  // Track Rendering (World Space)
   // =========================================================================
-  function isVisible(x, width, margin = 120) {
+  function isVisible(x, width, margin = 140) {
     return x + width + margin >= state.cameraX && x - margin <= state.cameraX + CONFIG.WIDTH;
   }
 
   function drawSuspensionTower(ctx, tx, deckY) {
     const towerTopY = deckY - 248;
 
-    // Submerged foundation pier
     ctx.fillStyle = "#0b1424";
     ctx.fillRect(tx - 32, deckY + CONFIG.ROAD_HEIGHT, 64, CONFIG.HEIGHT - (deckY + CONFIG.ROAD_HEIGHT));
 
-    // A-frame twin vertical steel tower legs
     ctx.fillStyle = "#16243d";
     ctx.fillRect(tx - 16, towerTopY, 32, deckY - towerTopY);
     ctx.fillStyle = "#223456";
     ctx.fillRect(tx - 16, towerTopY, 10, deckY - towerTopY);
 
-    // Cross braces
     ctx.fillStyle = "#1d2f4d";
     ctx.fillRect(tx - 26, towerTopY + 36, 52, 11);
     ctx.fillRect(tx - 24, towerTopY + 106, 48, 11);
     ctx.fillRect(tx - 22, towerTopY + 176, 44, 10);
 
-    // Decorative back-stay cables anchored cleanly to the platform ends
     ctx.save();
     ctx.strokeStyle = "rgba(226, 232, 240, 0.28)";
     ctx.lineWidth = 2;
@@ -554,7 +862,6 @@
     }
     ctx.restore();
 
-    // Red aviation warning beacon at peak
     const pulse = 0.45 + 0.55 * Math.sin(state.elapsed * 4.2 + tx * 0.01);
     ctx.fillStyle = "#334155";
     ctx.fillRect(tx - 2, towerTopY - 18, 4, 18);
@@ -599,11 +906,9 @@
   function drawWarningBeacon(ctx, x, y, phaseOffset) {
     const pulse = 0.3 + 0.7 * Math.pow(Math.max(0, Math.sin(state.elapsed * 5.2 + phaseOffset)), 1.5);
 
-    // Post
     ctx.fillStyle = "#334155";
     ctx.fillRect(x - 3, y - 24, 6, 24);
 
-    // Glow
     const glow = ctx.createRadialGradient(x, y - 26, 2, x, y - 26, 26);
     glow.addColorStop(0, `rgba(251, 191, 36, ${(pulse * 0.9).toFixed(3)})`);
     glow.addColorStop(0.5, `rgba(245, 158, 11, ${(pulse * 0.25).toFixed(3)})`);
@@ -613,7 +918,6 @@
     ctx.arc(x, y - 26, 26, 0, Math.PI * 2);
     ctx.fill();
 
-    // Lamp dome
     ctx.fillStyle = pulse > 0.55 ? "#fef08a" : "#b45309";
     ctx.beginPath();
     ctx.arc(x, y - 26, 4.5, 0, Math.PI * 2);
@@ -639,32 +943,28 @@
   function drawStartGantry(ctx, x, deckY) {
     const topY = deckY - 118;
 
-    // Back steel pillar
     ctx.fillStyle = "#1e293b";
     ctx.fillRect(x - 14, topY, 12, 118);
 
-    // Overhead arch truss
     ctx.fillStyle = "#0f172a";
     ctx.fillRect(x - 24, topY - 8, 92, 30);
     ctx.strokeStyle = "#38bdf8";
     ctx.lineWidth = 2;
     ctx.strokeRect(x - 24, topY - 8, 92, 30);
 
-    // Checkered accent strip
     drawCheckeredStrip(ctx, x - 22, topY + 22, 88, 6, 8);
 
-    // Sign label
     ctx.fillStyle = "#38bdf8";
     ctx.font = '800 13px "Segoe UI", system-ui, sans-serif';
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText("START", x + 22, topY + 7);
 
-    // Starting lights pod (amber/green ready signal)
+    const isRacing = state.screen === "playing";
     const lights = [
-      { lx: x - 10, color: "#ef4444", active: false },
-      { lx: x + 6, color: "#f59e0b", active: Math.sin(state.elapsed * 3) > 0.2 },
-      { lx: x + 22, color: "#22c55e", active: true },
+      { lx: x - 10, color: "#ef4444", active: !isRacing && Math.sin(state.elapsed * 3) < -0.2 },
+      { lx: x + 6, color: "#f59e0b", active: !isRacing && Math.sin(state.elapsed * 3) >= -0.2 },
+      { lx: x + 22, color: "#22c55e", active: isRacing },
     ];
     for (const light of lights) {
       ctx.fillStyle = light.active ? light.color : "#334155";
@@ -673,15 +973,16 @@
       ctx.fill();
       if (light.active) {
         ctx.fillStyle = light.color === "#22c55e"
-          ? "rgba(34, 197, 94, 0.35)"
-          : "rgba(245, 158, 11, 0.35)";
+          ? "rgba(34, 197, 94, 0.42)"
+          : light.color === "#ef4444"
+            ? "rgba(239, 68, 68, 0.35)"
+            : "rgba(245, 158, 11, 0.35)";
         ctx.beginPath();
         ctx.arc(light.lx + 16, topY - 16, 10, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
-    // Green starting flag on left lip of gantry
     ctx.fillStyle = "#94a3b8";
     ctx.fillRect(x - 22, topY - 38, 3, 30);
     const wave = Math.sin(state.elapsed * 6) * 3;
@@ -697,22 +998,18 @@
   function drawFinishGantry(ctx, x, deckY) {
     const topY = deckY - 134;
 
-    // Support pillars
     ctx.fillStyle = "#1e293b";
     ctx.fillRect(x - 16, topY, 14, 134);
     ctx.fillRect(x + 76, topY, 14, 134);
 
-    // Grand checkered banner beam
     ctx.fillStyle = "#0f172a";
     ctx.fillRect(x - 28, topY - 10, 130, 40);
     drawCheckeredStrip(ctx, x - 26, topY + 26, 126, 10, 9);
 
-    // Glowing gold border
     ctx.strokeStyle = "#f59e0b";
     ctx.lineWidth = 2.5;
     ctx.strokeRect(x - 28, topY - 10, 130, 46);
 
-    // FINISH text
     ctx.fillStyle = "#fef08a";
     ctx.shadowColor = "rgba(245, 158, 11, 0.7)";
     ctx.shadowBlur = 12;
@@ -722,7 +1019,6 @@
     ctx.fillText("FINISH", x + 37, topY + 9);
     ctx.shadowBlur = 0;
 
-    // Twin checkered victory flags waving on top
     const flagPositions = [x - 22, x + 94];
     for (let i = 0; i < flagPositions.length; i++) {
       const fx = flagPositions[i];
@@ -738,7 +1034,6 @@
       ctx.fill();
     }
 
-    // Victory spotlight cones illuminating the checkered line
     const cone = ctx.createLinearGradient(x + 37, topY + 36, x + 37, deckY + 28);
     cone.addColorStop(0, "rgba(254, 240, 138, 0.28)");
     cone.addColorStop(1, "rgba(254, 240, 138, 0)");
@@ -759,12 +1054,10 @@
     const roadBottom = y + CONFIG.ROAD_HEIGHT;
     const girderBottom = roadBottom + CONFIG.GIRDER_HEIGHT;
 
-    // Optional architectural cable-stayed tower behind mid platforms
     if (plat.hasTower) {
       drawSuspensionTower(ctx, x + width * 0.5, y);
     }
 
-    // Reinforced concrete piers descending into the river
     const pierXs = [x + 52];
     if (width > 540) {
       pierXs.push(x + width * 0.5);
@@ -777,17 +1070,14 @@
       ctx.fillStyle = "#1e293b";
       ctx.fillRect(px - 18, girderBottom - 2, 10, CONFIG.HEIGHT - (girderBottom - 2));
 
-      // Pier cap directly under girder
       ctx.fillStyle = "#334155";
       ctx.fillRect(px - 26, girderBottom - 2, 52, 9);
 
-      // Subtle water foam collar where pier meets water line
       ctx.fillStyle = "rgba(186, 230, 253, 0.24)";
       const ripple = Math.sin(state.elapsed * 2.4 + px * 0.02) * 3;
       ctx.fillRect(px - 24 + ripple * 0.5, CONFIG.WATER_Y + 28, 48, 3);
     }
 
-    // Street lamps placed cleanly inside each platform
     const spacing = plat.lampSpacing || 180;
     for (let lx = x + 95; lx < x + width - 75; lx += spacing) {
       ctx.fillStyle = "#475569";
@@ -804,7 +1094,6 @@
       ctx.fill();
     }
 
-    // Top steel guardrail
     ctx.fillStyle = "#64748b";
     ctx.fillRect(x, y - 10, width, 3);
     ctx.fillStyle = "#475569";
@@ -812,7 +1101,6 @@
       ctx.fillRect(rx, y - 10, 4, 10);
     }
 
-    // Asphalt road deck
     const asphalt = ctx.createLinearGradient(0, y, 0, roadBottom);
     asphalt.addColorStop(0, "#273041");
     asphalt.addColorStop(0.5, "#1d2432");
@@ -820,17 +1108,14 @@
     ctx.fillStyle = asphalt;
     ctx.fillRect(x, y, width, CONFIG.ROAD_HEIGHT);
 
-    // Top white shoulder edge stripe
     ctx.fillStyle = "rgba(241, 245, 249, 0.75)";
     ctx.fillRect(x, y + 3, width, 2);
 
-    // Center dashed racing lane stripe
     ctx.fillStyle = "#f59e0b";
     for (let dx = x + 28; dx < x + width - 36; dx += 68) {
       ctx.fillRect(dx, y + CONFIG.ROAD_HEIGHT / 2 - 2, Math.min(34, x + width - 26 - dx), 4);
     }
 
-    // Racing red/white rumble curb along lower deck edge
     const curbW = 26;
     for (let cx = x; cx < x + width; cx += curbW) {
       const segW = Math.min(curbW, x + width - cx);
@@ -839,7 +1124,6 @@
       ctx.fillRect(cx, roadBottom - 5, segW, 5);
     }
 
-    // Directional chevron arrows painted near the right edge leading into gaps
     if (index < PLATFORMS.length - 1) {
       ctx.save();
       ctx.strokeStyle = "rgba(253, 224, 71, 0.55)";
@@ -856,37 +1140,36 @@
       ctx.restore();
     }
 
-    // Starting line & grid boxes on start platform
     if (type === "start" && plat.startLineX != null) {
       drawCheckeredStrip(ctx, plat.startLineX, y + 2, 18, CONFIG.ROAD_HEIGHT - 7, 6);
-      // Grid box bracket behind start line
-      ctx.strokeStyle = "rgba(248, 250, 252, 0.55)";
+      // Grid box cleanly behind the start line where the player car spawns
+      ctx.strokeStyle = "rgba(248, 250, 252, 0.62)";
       ctx.lineWidth = 2;
-      ctx.strokeRect(plat.startLineX + 42, y + 10, 128, CONFIG.ROAD_HEIGHT - 22);
+      ctx.strokeRect(plat.startLineX - 178, y + 9, 166, CONFIG.ROAD_HEIGHT - 20);
       drawStartGantry(ctx, plat.startLineX, y);
 
-      // Subtle painted START label on road apron
-      ctx.fillStyle = "rgba(56, 189, 248, 0.65)";
+      // Left safety barrier abutment behind starting grid
+      drawHazardStripes(ctx, x, y - 22, 16, CONFIG.ROAD_HEIGHT + 22);
+      ctx.fillStyle = "#334155";
+      ctx.fillRect(x, y - 26, 20, 6);
+
+      ctx.fillStyle = "rgba(56, 189, 248, 0.75)";
       ctx.font = '800 10px "Cascadia Mono", Consolas, monospace';
       ctx.textAlign = "left";
-      ctx.fillText("START GRID", plat.startLineX - 88, y - 16);
+      ctx.fillText("START GRID", plat.startLineX - 170, y - 16);
     }
 
-    // Finish line & checkered runoff zone on finish platform
     if (type === "finish" && plat.finishLineX != null) {
       drawCheckeredStrip(ctx, plat.finishLineX, y + 2, 30, CONFIG.ROAD_HEIGHT - 7, 7);
-      // Checkered victory strip after the line
       drawCheckeredStrip(ctx, plat.finishLineX + 120, y + 14, 150, 16, 8);
       drawFinishGantry(ctx, plat.finishLineX, y);
 
-      // Safety end wall barrier at right end of finish platform
       const wallX = x + width - 22;
       drawHazardStripes(ctx, wallX, y - 24, 22, CONFIG.ROAD_HEIGHT + 24);
       ctx.fillStyle = "#334155";
       ctx.fillRect(wallX - 4, y - 28, 26, 6);
     }
 
-    // Steel truss girder underside
     ctx.fillStyle = "#0f172a";
     ctx.fillRect(x, roadBottom, width, CONFIG.GIRDER_HEIGHT);
     ctx.strokeStyle = "#2b3e60";
@@ -902,22 +1185,18 @@
     }
     ctx.stroke();
 
-    // Girder top/bottom steel flanges
     ctx.fillStyle = "#334155";
     ctx.fillRect(x, roadBottom, width, 4);
     ctx.fillStyle = "#1e293b";
     ctx.fillRect(x, girderBottom - 4, width, 4);
 
-    // Concrete hazard-striped abutment lips flanking every visible gap
     if (index > 0) {
-      // Left edge (landing side)
       drawHazardStripes(ctx, x, y, 14, CONFIG.ROAD_HEIGHT + CONFIG.GIRDER_HEIGHT);
       ctx.fillStyle = "#f8fafc";
       ctx.fillRect(x, y, 3, CONFIG.ROAD_HEIGHT);
       drawWarningBeacon(ctx, x + 8, y - 2, index * 1.3);
     }
     if (index < PLATFORMS.length - 1) {
-      // Right edge (takeoff side)
       const edgeX = x + width - 14;
       drawHazardStripes(ctx, edgeX, y, 14, CONFIG.ROAD_HEIGHT + CONFIG.GIRDER_HEIGHT);
       ctx.fillStyle = "#f8fafc";
@@ -925,7 +1204,6 @@
       drawWarningBeacon(ctx, x + width - 8, y - 2, index * 1.3 + 0.6);
     }
 
-    // Compact deck nameplate plaque along the steel fascia
     ctx.fillStyle = "rgba(15, 23, 42, 0.86)";
     const labelW = Math.max(96, plat.label.length * 7.6 + 18);
     const labelX = x + 32;
@@ -940,10 +1218,6 @@
     ctx.fillText(plat.label, labelX + labelW / 2, roadBottom + 15.5);
   }
 
-  /**
-   * Renders visual signifiers inside each open gap so the bridge-crossing challenge
-   * is unmistakable without cluttering the water below.
-   */
   function drawGapSignifiers(ctx, gap) {
     if (!isVisible(gap.x, gap.width, 60)) return;
 
@@ -951,8 +1225,6 @@
     const midY = (gap.leftY + gap.rightY) / 2;
 
     ctx.save();
-
-    // Subtle blueprint dashed connector line showing where a bridge span goes
     ctx.setLineDash([8, 8]);
     ctx.lineDashOffset = -state.elapsed * 22;
     ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
@@ -969,7 +1241,6 @@
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Dimension bracket above the gap
     const bracketY = Math.min(gap.leftY, gap.rightY) - 34;
     ctx.strokeStyle = "rgba(253, 224, 71, 0.65)";
     ctx.lineWidth = 1.4;
@@ -982,7 +1253,6 @@
     ctx.lineTo(gap.x + gap.width - 4, bracketY);
     ctx.stroke();
 
-    // Compact gap badge
     const badgeW = 92;
     const badgeH = 22;
     ctx.fillStyle = "rgba(9, 17, 34, 0.85)";
@@ -999,7 +1269,6 @@
     ctx.textBaseline = "middle";
     ctx.fillText(`GAP ${gap.index} • ${gap.spanMeters}m`, midX, bracketY + 0.5);
 
-    // Subtle animated hazard chevron below gap hinting drop into water
     const bob = Math.sin(state.elapsed * 3.5 + gap.index) * 3;
     ctx.strokeStyle = "rgba(248, 113, 113, 0.55)";
     ctx.lineWidth = 2;
@@ -1008,54 +1277,71 @@
     ctx.lineTo(midX, midY + 65 + bob);
     ctx.lineTo(midX + 9, midY + 56 + bob);
     ctx.stroke();
-
     ctx.restore();
   }
 
   // =========================================================================
-  // Hero GT Race Car (parked cleanly at the starting grid in Phase 3)
+  // Player GT Racing Vehicle Rendering
   // =========================================================================
   function drawRaceCar(ctx) {
-    if (!isVisible(state.car.x - 100, 220)) return;
+    const c = state.car;
+    if (c.splashed) return;
+    if (!isVisible(c.x - 100, 220)) return;
 
-    const bounce = Math.sin(state.elapsed * 12) * 0.45;
-    const carX = state.car.x;
-    const carY = state.car.y + bounce;
+    const speedFactor = clamp(Math.abs(c.vx) / CONFIG.CAR_MAX_SPEED, 0, 1);
+    const engineVib = Math.sin(state.elapsed * (c.grounded ? 16 + speedFactor * 28 : 8)) * (0.35 + speedFactor * 0.9);
+    const carY = c.y + (c.grounded ? engineVib : 0);
 
     ctx.save();
-    ctx.translate(carX, carY);
+    ctx.translate(c.x, carY);
 
-    // Headlight cone illuminating the starting deck toward Gap 1
-    const beam = ctx.createLinearGradient(76, -12, 310, 8);
-    beam.addColorStop(0, "rgba(254, 249, 195, 0.42)");
+    // Contact shadow stays flat on the road surface when grounded
+    if (c.grounded) {
+      ctx.fillStyle = "rgba(0, 0, 0, 0.52)";
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 88, 8.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.rotate(c.angle);
+
+    // Headlight beam ahead of nose
+    const beam = ctx.createLinearGradient(76, -12, 330, 8);
+    beam.addColorStop(0, "rgba(254, 249, 195, 0.44)");
     beam.addColorStop(0.55, "rgba(254, 240, 138, 0.14)");
     beam.addColorStop(1, "rgba(254, 240, 138, 0)");
     ctx.fillStyle = beam;
     ctx.beginPath();
     ctx.moveTo(76, -15);
-    ctx.lineTo(315, -34);
-    ctx.lineTo(315, 22);
+    ctx.lineTo(325, -34);
+    ctx.lineTo(325, 22);
     ctx.lineTo(76, -2);
     ctx.closePath();
     ctx.fill();
 
-    // Idle exhaust puff glow
-    const exhaustLen = 8 + Math.sin(state.elapsed * 18) * 3;
-    const exhaust = ctx.createLinearGradient(-82, -8, -82 - exhaustLen, -8);
-    exhaust.addColorStop(0, "rgba(56, 189, 248, 0.7)");
-    exhaust.addColorStop(1, "rgba(249, 115, 22, 0)");
+    // Reactive exhaust / nitro flame
+    const flameBase = c.boosting
+      ? 42 + Math.sin(state.elapsed * 65) * 14
+      : c.throttleActive
+        ? 18 + speedFactor * 16 + Math.sin(state.elapsed * 42) * 5
+        : 6 + Math.sin(state.elapsed * 18) * 2;
+    const exhaust = ctx.createLinearGradient(-82, -8, -82 - flameBase, -8);
+    if (c.boosting) {
+      exhaust.addColorStop(0, "#ffffff");
+      exhaust.addColorStop(0.28, "rgba(56, 189, 248, 0.95)");
+      exhaust.addColorStop(0.7, "rgba(99, 102, 241, 0.55)");
+      exhaust.addColorStop(1, "rgba(56, 189, 248, 0)");
+    } else {
+      exhaust.addColorStop(0, "rgba(254, 240, 138, 0.85)");
+      exhaust.addColorStop(0.45, "rgba(249, 115, 22, 0.72)");
+      exhaust.addColorStop(1, "rgba(249, 115, 22, 0)");
+    }
     ctx.fillStyle = exhaust;
     ctx.beginPath();
-    ctx.moveTo(-82, -11);
-    ctx.lineTo(-82 - exhaustLen, -8);
-    ctx.lineTo(-82, -4);
+    ctx.moveTo(-82, c.boosting ? -15 : -11);
+    ctx.lineTo(-82 - flameBase, -8);
+    ctx.lineTo(-82, c.boosting ? -1 : -4);
     ctx.closePath();
-    ctx.fill();
-
-    // Contact shadow
-    ctx.fillStyle = "rgba(0, 0, 0, 0.52)";
-    ctx.beginPath();
-    ctx.ellipse(0, 4, 88, 8.5, 0, 0, Math.PI * 2);
     ctx.fill();
 
     // Rear GT wing
@@ -1070,7 +1356,7 @@
     ctx.closePath();
     ctx.fill();
 
-    // Main body shell
+    // Body shell
     const bodyGrad = ctx.createLinearGradient(-86, -40, 86, 0);
     bodyGrad.addColorStop(0, "#b91c1c");
     bodyGrad.addColorStop(0.45, "#ef4444");
@@ -1090,8 +1376,8 @@
     ctx.closePath();
     ctx.fill();
 
-    // Yellow racing stripe
-    ctx.fillStyle = "#fde047";
+    // Side racing stripe
+    ctx.fillStyle = c.boosting ? "#38bdf8" : "#fde047";
     ctx.beginPath();
     ctx.moveTo(-78, -16);
     ctx.lineTo(81, -13);
@@ -1100,7 +1386,7 @@
     ctx.closePath();
     ctx.fill();
 
-    // Cockpit glass
+    // Tinted cockpit glass
     const glassGrad = ctx.createLinearGradient(-28, -42, 28, -26);
     glassGrad.addColorStop(0, "#0f172a");
     glassGrad.addColorStop(0.5, "#1e3a5f");
@@ -1114,7 +1400,6 @@
     ctx.closePath();
     ctx.fill();
 
-    // Glass sheen
     ctx.strokeStyle = "rgba(186, 230, 253, 0.55)";
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -1122,17 +1407,24 @@
     ctx.lineTo(10, -37);
     ctx.stroke();
 
-    // Taillight & headlight
-    ctx.fillStyle = "#ff4d6d";
-    ctx.shadowColor = "#ef4444";
-    ctx.shadowBlur = 10;
+    // Reactive taillights (brighter glow under braking)
+    ctx.fillStyle = c.braking ? "#ff1f4b" : "#ff4d6d";
+    ctx.shadowColor = c.braking ? "#ff0033" : "#ef4444";
+    ctx.shadowBlur = c.braking ? 22 : 10;
     ctx.fillRect(-83, -23, 5, 8);
     ctx.shadowBlur = 0;
 
+    // Reverse light indicator when backing up
+    if (c.vx < -10) {
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(-83, -15, 4, 4);
+    }
+
+    // Headlight lens
     ctx.fillStyle = "#fef9c3";
     ctx.fillRect(77, -17, 7, 5);
 
-    // Racing number badge
+    // Side racing number badge
     ctx.fillStyle = "#f8fafc";
     ctx.beginPath();
     ctx.arc(0, -18, 8.8, 0, Math.PI * 2);
@@ -1143,14 +1435,14 @@
     ctx.textBaseline = "middle";
     ctx.fillText("69", 0, -17.5);
 
-    // Wheels
-    drawWheel(ctx, -50, -3, 15);
-    drawWheel(ctx, 50, -3, 15);
+    // Rotating wheels synced to vehicle travel distance
+    drawWheel(ctx, -CONFIG.CAR_WHEEL_OFFSET_X, -3, CONFIG.CAR_WHEEL_RADIUS, c.wheelAngle);
+    drawWheel(ctx, CONFIG.CAR_WHEEL_OFFSET_X, -3, CONFIG.CAR_WHEEL_RADIUS, c.wheelAngle);
 
     ctx.restore();
   }
 
-  function drawWheel(ctx, x, y, radius) {
+  function drawWheel(ctx, x, y, radius, angle) {
     ctx.save();
     ctx.translate(x, y);
 
@@ -1170,6 +1462,7 @@
     ctx.arc(0, 0, radius * 0.58, 0, Math.PI * 2);
     ctx.fill();
 
+    ctx.rotate(angle);
     ctx.strokeStyle = "#1e293b";
     ctx.lineWidth = 2.1;
     for (let i = 0; i < 5; i++) {
@@ -1189,8 +1482,7 @@
   }
 
   // =========================================================================
-  // Track Minimap (Screen Space, anchored cleanly above bottom bar)
-  // Shows every platform, visible gap, start/finish marker, and camera frame.
+  // Track Minimap & Status Callout Banner
   // =========================================================================
   function getMinimapRect() {
     const mapW = 540;
@@ -1210,7 +1502,6 @@
     const scaleX = innerW / TRACK.totalWidth;
 
     ctx.save();
-    // Translucent panel
     ctx.fillStyle = "rgba(9, 17, 34, 0.78)";
     ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
     ctx.lineWidth = 1;
@@ -1219,47 +1510,54 @@
     ctx.fill();
     ctx.stroke();
 
-    // Base water line behind map
     ctx.strokeStyle = "rgba(56, 189, 248, 0.25)";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(rect.x + padX, rect.y + 24);
-    ctx.lineTo(rect.x + rect.w - padX, rect.y + 24);
+    ctx.moveTo(rect.x + padX, rect.y + 23);
+    ctx.lineTo(rect.x + rect.w - padX, rect.y + 23);
     ctx.stroke();
 
-    // Platforms (subtle relative height reflected)
     for (const p of TRACK.platforms) {
       const px = rect.x + padX + p.x * scaleX;
       const pw = Math.max(4, p.width * scaleX);
       const elevOffset = (p.y - 492) * 0.22;
-      const py = rect.y + 15 + elevOffset;
+      const py = rect.y + 14 + elevOffset;
       ctx.fillStyle = p.type === "start" ? "#38bdf8" : p.type === "finish" ? "#f59e0b" : "#cbd5e1";
       ctx.fillRect(px, py, pw, 5);
     }
 
-    // Start & Finish marker pins
+    // Start & finish pins
     const startMx = rect.x + padX + TRACK.startX * scaleX;
     const finishMx = rect.x + padX + TRACK.finishX * scaleX;
     ctx.fillStyle = "#22c55e";
     ctx.beginPath();
-    ctx.arc(startMx, rect.y + 11, 3.5, 0, Math.PI * 2);
+    ctx.arc(startMx, rect.y + 10, 3.2, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = "#ef4444";
+    ctx.fillStyle = "#f59e0b";
     ctx.beginPath();
-    ctx.arc(finishMx, rect.y + 11, 3.5, 0, Math.PI * 2);
+    ctx.arc(finishMx, rect.y + 10, 3.2, 0, Math.PI * 2);
     ctx.fill();
+
+    // Live player vehicle indicator dot on minimap
+    const carMx = rect.x + padX + state.car.x * scaleX;
+    ctx.fillStyle = "#ef4444";
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(carMx, rect.y + 15, 4.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
 
     // Active camera viewport bracket
     const vx = rect.x + padX + state.cameraX * scaleX;
     const vw = CONFIG.WIDTH * scaleX;
-    ctx.strokeStyle = "#fde047";
-    ctx.fillStyle = "rgba(253, 224, 71, 0.14)";
-    ctx.lineWidth = 1.5;
-    ctx.fillRect(vx, rect.y + 4, vw, rect.h - 8);
-    ctx.strokeRect(vx, rect.y + 4, vw, rect.h - 8);
+    ctx.strokeStyle = "rgba(253, 224, 71, 0.72)";
+    ctx.fillStyle = "rgba(253, 224, 71, 0.08)";
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(vx, rect.y + 3, vw, rect.h - 6);
+    ctx.strokeRect(vx, rect.y + 3, vw, rect.h - 6);
 
-    // Compact labels
     ctx.fillStyle = "rgba(203, 213, 225, 0.85)";
     ctx.font = '700 8px "Cascadia Mono", Consolas, monospace';
     ctx.textAlign = "left";
@@ -1267,11 +1565,46 @@
     ctx.fillText("S", rect.x + 6, rect.y + rect.h / 2 + 0.5);
     ctx.textAlign = "right";
     ctx.fillText("F", rect.x + rect.w - 6, rect.y + rect.h / 2 + 0.5);
+    ctx.restore();
+  }
 
+  function drawNoticeBanner(ctx) {
+    if (state.noticeTimer <= 0 || !state.noticeText) return;
+
+    const alpha = clamp(state.noticeTimer / 0.4, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = '900 28px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = state.car.splashed ? "#fca5a5" : "#fef08a";
+    ctx.shadowColor = "rgba(0, 0, 0, 0.75)";
+    ctx.shadowBlur = 16;
+    ctx.fillText(state.noticeText, CONFIG.WIDTH / 2, 162);
     ctx.restore();
   }
 
   function drawAtmosphere(ctx) {
+    // Subtle speed streaks at high speed / nitro boost
+    const speedIntensity = clamp((Math.abs(state.car.speedKmh) - 115) / 130, 0, 1);
+    if (speedIntensity > 0.05) {
+      ctx.save();
+      ctx.strokeStyle = state.car.boosting
+        ? `rgba(125, 211, 252, ${(speedIntensity * 0.34).toFixed(3)})`
+        : `rgba(255, 255, 255, ${(speedIntensity * 0.22).toFixed(3)})`;
+      ctx.lineWidth = state.car.boosting ? 2 : 1.4;
+      for (let i = 0; i < 8; i++) {
+        const y = 370 + i * 24;
+        const period = 900 + i * 110;
+        const x = CONFIG.WIDTH - ((state.elapsed * 1200 * speedIntensity + i * 210) % period);
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + 42 + speedIntensity * 72, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     const vignette = ctx.createRadialGradient(
       CONFIG.WIDTH / 2,
       CONFIG.HEIGHT / 2,
@@ -1290,14 +1623,12 @@
     const ctx = state.ctx;
     if (!ctx) return;
 
-    // 1. Background layers (screen space with parallax)
     drawSky(ctx);
     drawClouds(ctx);
     drawMountains(ctx);
     drawSkyline(ctx);
     drawWater(ctx);
 
-    // 2. World-space track layer
     ctx.save();
     ctx.translate(-Math.round(state.cameraX), 0);
 
@@ -1308,11 +1639,12 @@
       drawGapSignifiers(ctx, gap);
     }
     drawRaceCar(ctx);
+    drawParticles(ctx);
 
     ctx.restore();
 
-    // 3. Atmosphere & Track overview minimap
     drawAtmosphere(ctx);
+    drawNoticeBanner(ctx);
     drawTrackMinimap(ctx);
   }
 
@@ -1334,7 +1666,7 @@
   }
 
   // =========================================================================
-  // UI, Mouse Minimap Jump, and Keyboard Controls
+  // UI, Minimap Peek & Keyboard Controls
   // =========================================================================
   function getCanvasLogicalPoint(event) {
     const rect = state.canvas.getBoundingClientRect();
@@ -1356,7 +1688,7 @@
     state.ui.screenStatus = document.getElementById("screen-status");
 
     if (state.ui.btnReady) {
-      state.ui.btnReady.addEventListener("click", () => setScreen("track-preview"));
+      state.ui.btnReady.addEventListener("click", () => setScreen("playing"));
     }
 
     if (state.ui.btnSound) {
@@ -1376,7 +1708,7 @@
       });
     }
 
-    // Allow clicking anywhere on the track minimap to jump the camera to that section
+    // Clicking the minimap peeks at any section of the track until the player drives again
     if (state.canvas) {
       state.canvas.addEventListener("pointerdown", (event) => {
         const pt = getCanvasLogicalPoint(event);
@@ -1388,56 +1720,87 @@
           pt.y <= map.y + map.h
         ) {
           if (state.screen === "title") {
-            setScreen("track-preview");
+            setScreen("playing");
           }
-          state.autoTour = false;
           const padX = 18;
           const ratio = clamp((pt.x - (map.x + padX)) / (map.w - padX * 2), 0, 1);
           const centerWorldX = ratio * TRACK.totalWidth;
-          state.targetCameraX = clamp(centerWorldX - CONFIG.WIDTH / 2, 0, TRACK.maxCameraX);
-          updateStatusBadge();
+          state.cameraOverrideX = clamp(centerWorldX - CONFIG.WIDTH / 2, 0, TRACK.maxCameraX);
         }
       });
     }
 
     window.addEventListener("keydown", (event) => {
       const key = event.key;
+      const isDriveKey =
+        key === "ArrowRight" ||
+        key === "ArrowLeft" ||
+        key === "ArrowUp" ||
+        key === "ArrowDown" ||
+        key === "d" ||
+        key === "D" ||
+        key === "a" ||
+        key === "A" ||
+        key === "w" ||
+        key === "W" ||
+        key === "s" ||
+        key === "S" ||
+        key === " ";
 
-      if (key === "ArrowLeft" || key === "a" || key === "A") {
-        state.keys.left = true;
-        if (state.screen === "title") setScreen("track-preview");
-        state.autoTour = false;
-        updateStatusBadge();
-      } else if (key === "ArrowRight" || key === "d" || key === "D") {
-        state.keys.right = true;
-        if (state.screen === "title") setScreen("track-preview");
-        state.autoTour = false;
-        updateStatusBadge();
-      } else if (key === "Home") {
-        if (state.screen === "title") setScreen("track-preview");
-        state.autoTour = false;
-        state.targetCameraX = 0;
-        updateStatusBadge();
-      } else if (key === "End") {
-        if (state.screen === "title") setScreen("track-preview");
-        state.autoTour = false;
-        state.targetCameraX = TRACK.maxCameraX;
-        updateStatusBadge();
-      } else if ((key === "Enter" || key === " ") && state.screen === "title") {
+      if (isDriveKey) {
         event.preventDefault();
-        setScreen("track-preview");
-      } else if ((key === "r" || key === "R" || key === "Escape") && state.screen === "track-preview") {
+      }
+
+      if (key === "ArrowRight" || key === "d" || key === "D") {
+        state.keys.right = true;
+        if (state.screen === "title") setScreen("playing");
+      } else if (key === "ArrowLeft" || key === "a" || key === "A") {
+        state.keys.left = true;
+        if (state.screen === "title") setScreen("playing");
+      } else if (key === "ArrowUp" || key === "w" || key === "W") {
+        state.keys.up = true;
+        if (state.screen === "title") setScreen("playing");
+      } else if (key === "ArrowDown" || key === "s" || key === "S") {
+        state.keys.down = true;
+      } else if (key === " ") {
+        state.keys.boost = true;
+        if (state.screen === "title") setScreen("playing");
+      } else if (key === "Enter" && state.screen === "title") {
+        event.preventDefault();
+        setScreen("playing");
+      } else if (key === "r" || key === "R") {
+        if (state.screen === "title") {
+          setScreen("playing");
+        } else {
+          resetVehicle(false);
+        }
+      } else if (key === "Escape" && state.screen === "playing") {
         setScreen("title");
       }
     });
 
     window.addEventListener("keyup", (event) => {
       const key = event.key;
-      if (key === "ArrowLeft" || key === "a" || key === "A") {
-        state.keys.left = false;
-      } else if (key === "ArrowRight" || key === "d" || key === "D") {
+      if (key === "ArrowRight" || key === "d" || key === "D") {
         state.keys.right = false;
+      } else if (key === "ArrowLeft" || key === "a" || key === "A") {
+        state.keys.left = false;
+      } else if (key === "ArrowUp" || key === "w" || key === "W") {
+        state.keys.up = false;
+      } else if (key === "ArrowDown" || key === "s" || key === "S") {
+        state.keys.down = false;
+      } else if (key === " ") {
+        state.keys.boost = false;
       }
+    });
+
+    // Clear held keys on window blur so the car never gets stuck accelerating
+    window.addEventListener("blur", () => {
+      state.keys.left = false;
+      state.keys.right = false;
+      state.keys.up = false;
+      state.keys.down = false;
+      state.keys.boost = false;
     });
   }
 
