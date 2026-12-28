@@ -2,17 +2,94 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>G0069: Bridge Racer</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <main class="game-shell" aria-label="G0069: Bridge Racer game viewport">
+  <main class="game-shell" aria-label="G0069: Bridge Racer game screen">
     <div id="game-container" class="game-container">
       <canvas id="gameCanvas" width="1280" height="720">
         Your browser does not support HTML5 Canvas 2D.
       </canvas>
-      <div id="hud-layer" class="hud-layer" aria-hidden="true"></div>
+
+      <!-- Single-screen HUD and interface overlay -->
+      <div id="hud-layer" class="hud-layer">
+        <!-- Top Racing Bar -->
+        <header class="top-bar">
+          <div class="brand-chip">
+            <span class="brand-code">G0069</span>
+            <span class="brand-name">BRIDGE RACER</span>
+          </div>
+
+          <div class="hud-metrics" aria-label="Race telemetry">
+            <div class="metric-card">
+              <span class="metric-label">DISTANCE</span>
+              <span id="hud-distance" class="metric-value">0000<small>m</small></span>
+            </div>
+            <div class="metric-card metric-speed">
+              <span class="metric-label">SPEED</span>
+              <span id="hud-speed" class="metric-value">0<small>km/h</small></span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-label">SCORE</span>
+              <span id="hud-score" class="metric-value">00000</span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-label">BEST</span>
+              <span id="hud-best" class="metric-value">00000</span>
+            </div>
+          </div>
+
+          <div class="top-actions">
+            <button id="btn-sound" class="icon-btn" type="button" title="Toggle Sound" aria-label="Toggle Sound" aria-pressed="true">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                <path class="sound-wave" d="M15.5 8.5a5 5 0 010 7" />
+                <path class="sound-wave" d="M18.8 5.2a9 9 0 010 13.6" />
+                <path class="sound-mute" d="M22 9l-6 6M16 9l6 6" />
+              </svg>
+            </button>
+            <button id="btn-fullscreen" class="icon-btn" type="button" title="Toggle Fullscreen" aria-label="Toggle Fullscreen">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Center Title Overlay (keeps car and bridge visible below) -->
+        <section id="title-overlay" class="title-overlay" aria-label="Game title screen">
+          <div class="title-card">
+            <div class="title-eyebrow">
+              <span class="status-dot"></span>
+              <span>GRAND SUSPENSION CIRCUIT</span>
+            </div>
+            <h1 class="game-title">BRIDGE <span>RACER</span></h1>
+            <p class="game-subtitle">High-speed dusk sprint across the coastal span</p>
+
+            <div class="title-actions">
+              <button id="btn-ready" class="btn-primary" type="button">
+                <span>READY TO RACE</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M5 12h14M13 5l7 7-7 7" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Subtle bottom strip with controls hint -->
+        <footer class="bottom-bar">
+          <div class="controls-strip" aria-label="Planned controls">
+            <span class="key-hint"><kbd>A</kbd><kbd>D</kbd> or <kbd>←</kbd><kbd>→</kbd> Drive</span>
+            <span class="key-hint"><kbd>W</kbd> / <kbd>↑</kbd> Throttle</span>
+            <span class="key-hint"><kbd>Space</kbd> Boost</span>
+            <span class="key-hint"><kbd>R</kbd> Reset</span>
+          </div>
+          <div id="screen-status" class="screen-badge">SCREEN READY • 1280×720</div>
+        </footer>
+      </div>
     </div>
   </main>
 
